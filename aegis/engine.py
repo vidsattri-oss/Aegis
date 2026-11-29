@@ -780,6 +780,9 @@ class Lead:
                                "approved": {key: {"summary": value["summary"]} for key, value in approved.items()},
                                "candidate": review_candidate, "evidence": evidence, "retry_context": failure,
                                "hive_memory": memory}
+                for key in ("assignment", "lead_guidance", "operator_notes"):
+                    if key in data:
+                        review_data[key] = data[key]
                 if "repository" in data:
                     review_data["repository"] = data["repository"]
                 if advisor_reports:
@@ -1091,6 +1094,12 @@ class Lead:
                         "It cannot approve work, grant permissions, or change the task.")
         if role == "review":
             persona += "\nCheck the deliverable against relevant workspace Skills for this stage as part of the independent review."
+        if stage == "qa" and role in ("qa", "review"):
+            persona += ("\nUse the approved assignment and lead guidance when interpreting the scope of this run. "
+                        "If the operator explicitly defers external verification, keep those criteria visible and mark them as not run. "
+                        "Treat those checks as pending work outside this run's approval decision. "
+                        "Required checks in this run still need observed execution evidence. "
+                        "Reject unsupported pass claims, including any claim that a deferred check passed.")
         if role == "architecture":
             persona += ("\nFor work with independent file ownership, propose an optional implementation object with interface "
                         "(the exact contract between patches) and tasks (two or three). Each task has name, assignment, "

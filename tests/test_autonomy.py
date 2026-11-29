@@ -188,3 +188,51 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(len([agent for agent in result["agents"] if agent["role"] == "development"]), 2)
         self.assertIn("<!-- Repair verified -->", (lead.repo.root / f"projects/{project['id']}/app/index.html").read_text())
         self.assertEqual(len(lead.store.rows("SELECT id FROM events WHERE kind='repair_requested'")), 1)
+
+    def test_qa_review_uses_the_same_scope_and_operator_notes_as_the_qa_agent(self):
+        docker = test_workspace.DockerFixture()
+        lead = self.lead(docker)
+        project = lead.create_project("QA scope fixture")
+        sid = lead.store.session(project["id"], "Check the local board and measure its hosted load time.",
+                                 provider_settings({"kind": "demo"}))
+        lead.store.update(sid, state="running", stage="qa")
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        plan = copy.deepcopy(demo.EXAMPLES["lead"])
+        plan["stages"]["qa"] = "Verify the local board and measure the hosted page."
+        plan["crew_notes"] = {"qa": "Measure the actual hosted page when it is available."}
+        plan["criteria"] = [plan["criteria"][0], {"id": "AC2", "description": "Measure hosted page load time."}]
+        qa_plan = copy.deepcopy(demo.EXAMPLES["qa"])
+        qa_plan["checks"] = [qa_plan["checks"][0], {"criterion": "AC2", "evidence": "Hosted measurement pending."}]
+        note = "Verify the local board now. Defer hosted verification until the page is available and report it as not run."
+        qa_notes = []
+
+        def model(session, role, data, agent, until, sample, **options):
+            notes = data.get("operator_notes", [])
+            self.assertIn("mark them as not run", agent["persona"])
+            self.assertIn("still need observed execution evidence", agent["persona"])
+            if role == "qa":
+                qa_notes.append(notes)
+                return qa_plan
+            self.assertEqual(role, "review")
+            self.assertEqual(notes, qa_notes[-1])
+            self.assertEqual(data["assignment"], plan["stages"]["qa"])
+            self.assertEqual(data["lead_guidance"], plan["crew_notes"]["qa"])
+            self.assertEqual(data["criteria"], plan["criteria"])
+            self.assertEqual(data["evidence"]["exitCode"], 0)
+            if not notes:
+                lead.chat(sid, note, handoff=True)
+                return {"passed": False, "checks": ["Hosted evidence missing"], "feedback": "AC2 is required for this run."}
+            self.assertEqual(notes, [note])
+            return {"passed": True, "checks": ["Local board verified", "AC2 not run"], "feedback": "Local QA complete."}
+
+        approved = {"lead": plan, "development": demo.EXAMPLES["development"]}
+        with patch.object(lead, "ask_model", side_effect=model):
+            lead.run_stage(session, lead.repo.checkout(session), "qa", approved, {}, True, None)
+
+        self.assertEqual(qa_notes, [[], [note]])
+        self.assertEqual(docker.executions, ["qa", "qa"])
+        gate = lead.store.row("SELECT state,details FROM gates WHERE session_id=? AND stage='qa'", (sid,))
+        self.assertEqual(gate["state"], "passed")
+        self.assertEqual(gate["details"]["attempt"], 2)
+        self.assertIn("AC2 not run", gate["details"]["review"]["checks"])
