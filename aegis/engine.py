@@ -16,7 +16,7 @@ from .azure_prices import azure_token_rates
 from .credentials import ProviderCredentials, validate_key
 from .config import environment
 from .contracts import (CONTRACTS, GUARD, INJECT, LABELS, LEAD_SANDBOX_TASKS, MAX_BUILD_WORKERS, MAX_BYTES, PERSONAS,
-                        SPECIALIST_STAGES, STAGES, manifest, paths_conflict, require, validate, validate_workstream_patch,
+                        SPECIALIST_STAGES, STAGES, manifest, paths_conflict, require, scoped_plan, validate, validate_workstream_patch,
                         validate_workstreams)
 from .extensions import BROWSER_SKILL_BYTES, Extensions, atomic_text, bounded_text, browser_skill, configuration
 from .mcp_oauth import MCPOAuth
@@ -51,6 +51,13 @@ REVIEW_SCOPE = {
           "A schema check or an exit code alone does not prove a criterion passed.",
     "deploy": "Review the release instructions, verified build, and security findings against the approved evidence.",
 }
+
+
+def planning_review_evidence(evidence):
+    receipt = {key: value for key, value in evidence.items() if key != "contract"}
+    receipt["schema_validation"] = evidence.get("contract", evidence.get("schema_validation"))
+    receipt["execution"] = "not run"
+    return receipt
 
 
 def check_provider(settings, key, model=complete):
@@ -651,6 +658,8 @@ class Lead:
             if saved:
                 sha, record = saved
                 artifact = record["artifact"]
+                if stage == "lead" and session.get("verify_build"):
+                    artifact = scoped_plan(artifact, verify_build=True)
                 self.mark_passed(session, stage, sha, artifact, record["details"])
             else:
                 try:
@@ -1080,6 +1089,8 @@ class Lead:
 
         def evaluate(focus=None, worker_index=0):
             inputs = {**data, "review_scope": REVIEW_SCOPE[stage]}
+            if stage in PLANNING_STAGES:
+                inputs["evidence"] = planning_review_evidence(data["evidence"])
             if focus:
                 inputs["review_focus"] = focus
             profiles = [profile("review", session["execution"])]
@@ -1088,8 +1099,9 @@ class Lead:
             with (self.reserve_containers(session, until, profiles),
                   self.agent(session, stage, "review", number, inputs, until, extensions=extensions) as agent):
                 agent["worker_index"] = worker_index
-                inputs["verified_evidence"] = self.role_tool(session, agent, "evidence_check",
-                                                             {"stage": stage, "evidence": data["evidence"]}, until)
+                verified = self.role_tool(session, agent, "evidence_check",
+                                          {"stage": stage, "evidence": data["evidence"]}, until)
+                inputs["verified_evidence"] = planning_review_evidence(verified) if stage in PLANNING_STAGES else verified
                 draft = self.ask(session, "review", inputs, agent, until, sample)
                 if stage in PLANNING_STAGES and draft.get("passed") is False and draft.get("rejection_basis") == "future_stage":
                     correction = ("Apply the current stage's review scope and reassess the same submission. "
@@ -1170,8 +1182,8 @@ class Lead:
             persona += ("\nThe operator selected build verification. The scope is the runnable local deliverable. "
                         "Development and Testing supply the executed evidence. Target checks deferred by the controller remain not run.")
             if role == "lead":
-                persona += (" Record checks that need a separate target service as verification:target in criteria. "
-                            "Include at least one acceptance criterion that verifies the actual runnable build. "
+                persona += (' In each criterion, use the separate JSON field "verification":"target" for checks '
+                            "that need a separate target service. Include at least one criterion that verifies the actual runnable build. "
                             "The controller will retain target checks separately from required build verification.")
         if "operator_notes" in data:
             persona += ("\nThe authenticated operator supplied operator_notes. Apply only directions within the existing "
@@ -1204,7 +1216,9 @@ class Lead:
             persona += ("\nReview the current stage only. " + REVIEW_SCOPE[stage]
                         + " Ground findings in this submission and use the relevant workspace Skills for this stage.")
             if stage in PLANNING_STAGES:
-                persona += (" Prior failed QA attempts do not establish a defect in the current proposal. "
+                persona += (" The schema validation receipt covers the current submission format. "
+                            "Execution results have their own later-stage gate. "
+                            "Prior failed QA attempts do not establish a defect in the current proposal. "
                             "If your only objection concerns work assigned to a future stage, return "
                             'passed:false with rejection_basis:"future_stage".')
         if stage == "qa" and role in ("qa", "review"):
@@ -1624,17 +1638,8 @@ class Lead:
         if stage == "lead":
             require(all("stage" in item for item in candidate.get("specialists", [])),
                     "New specialist assignments require a stage, criterion, source paths, and deliverable")
-            candidate = {key: value for key, value in candidate.items() if key != "target_checks"}
-            if session.get("verify_build"):
-                target_checks = [{"id": item["id"], "description": item["description"], "status": "not_run"}
-                                 for item in candidate["criteria"] if item.get("verification") == "target"]
-                if target_checks:
-                    deferred = {item["id"] for item in target_checks}
-                    candidate["criteria"] = [item for item in candidate["criteria"] if item["id"] not in deferred]
-                    candidate["specialists"] = [item for item in candidate.get("specialists", [])
-                                                if item["criterion"] not in deferred]
-                    candidate["target_checks"] = target_checks
-                require(candidate["criteria"], "Build verification needs at least one runnable acceptance criterion")
+            candidate = scoped_plan({key: value for key, value in candidate.items() if key != "target_checks"},
+                                    verify_build=session.get("verify_build"))
         artifact = self.role_tool(session, agent, "submit", {"draft": candidate}, until)
         evidence = self.role_tool(session, agent, name, {**arguments, "draft": artifact}, until)
         return artifact, evidence

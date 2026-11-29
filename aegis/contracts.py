@@ -86,6 +86,27 @@ def field(obj, key):
     return value
 
 
+def scoped_plan(plan, *, verify_build):
+    criteria = []
+    for item in plan["criteria"]:
+        description = item["description"].rstrip()
+        tag = re.search(r"\s+verification:\s*(observed|target)\.?$", description, re.IGNORECASE)
+        if "verification" not in item and tag:
+            item = {**item, "description": description[:tag.start()], "verification": tag[1].lower()}
+        criteria.append(item)
+    result = {**plan, "criteria": criteria}
+    if verify_build:
+        target_checks = [{"id": item["id"], "description": item["description"], "status": "not_run"}
+                         for item in criteria if item.get("verification") == "target"]
+        if target_checks:
+            deferred = {item["id"] for item in target_checks}
+            result["criteria"] = [item for item in criteria if item["id"] not in deferred]
+            result["specialists"] = [item for item in plan.get("specialists", []) if item.get("criterion") not in deferred]
+            result["target_checks"] = [*plan.get("target_checks", []), *target_checks]
+        require(result["criteria"], "Build verification needs at least one runnable acceptance criterion")
+    return result
+
+
 def paths_conflict(left, right):
     left, right = left.casefold(), right.casefold()
     return left == right or left.startswith(right + "/") or right.startswith(left + "/")

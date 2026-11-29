@@ -268,7 +268,7 @@ class AutonomyTest(unittest.TestCase):
         plan = copy.deepcopy(demo.EXAMPLES["lead"])
         target = {"id": "AC5", "description": "Observe the planner on an existing hosted deployment."}
         required = list(plan["criteria"])
-        plan["criteria"].append({**target, "verification": "target"})
+        plan["criteria"].append({**target, "description": target["description"] + " verification: target"})
         plan["target_checks"] = [{**target, "status": "passed"}]
         plan["specialists"] = [{"name": "Hosted check", "persona": "Review deployment readiness.",
                                 "assignment": "Verify the separate hosted deployment.", "stage": "qa", "criterion": "AC5",
@@ -346,6 +346,10 @@ class AutonomyTest(unittest.TestCase):
                 self.assertIn("Review the plan", data["review_scope"])
                 self.assertIn("Source is a Development deliverable", agent["persona"])
                 self.assertNotIn("exitCode", data["evidence"])
+                for receipt in (data["evidence"], data["verified_evidence"]):
+                    self.assertNotIn("contract", receipt)
+                    self.assertEqual(receipt["schema_validation"], "passed")
+                    self.assertEqual(receipt["execution"], "not run")
                 decisions.append(data.get("review_correction"))
                 if len(decisions) == 1:
                     return {"passed": False, "checks": ["Execution results absent"], "feedback": "Show implemented source.",

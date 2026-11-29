@@ -10,10 +10,26 @@ from unittest.mock import patch
 
 from test_workspace import DockerFixture
 
-from aegis.contracts import paths_conflict, safe_path
+from aegis.contracts import paths_conflict, safe_path, scoped_plan
 from aegis.engine import Lead, VerificationBlocked
 from aegis.sandbox import ContainerCapacity
 from aegis.store import Store
+
+
+class PlanInvariants(unittest.TestCase):
+    def test_explicit_verification_labels_survive_saved_plan_reuse(self):
+        local = {"id": "AC1", "description": "Observe the local build."}
+        external = {"id": "AC2", "description": "Observe an external service."}
+        plan = {"criteria": [{**local, "description": local["description"] + " verification: observed"},
+                             {**external, "description": external["description"] + " verification: target."}]}
+        strict = scoped_plan(plan, verify_build=False)
+        self.assertEqual(strict["criteria"], [{**local, "verification": "observed"},
+                                              {**external, "verification": "target"}])
+        self.assertNotIn("target_checks", strict)
+        build = scoped_plan(plan, verify_build=True)
+        self.assertEqual(build["criteria"], [{**local, "verification": "observed"}])
+        self.assertEqual(build["target_checks"], [{**external, "status": "not_run"}])
+        self.assertEqual(scoped_plan(build, verify_build=True), build)
 
 
 class StoreInvariants(unittest.TestCase):
