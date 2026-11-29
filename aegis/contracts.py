@@ -190,6 +190,9 @@ def validate(role, obj):
             require(isinstance(item, dict) and re.fullmatch(r"AC[1-9][0-9]?", str(item.get("id"))),
                     "Acceptance criterion IDs must be AC1, AC2, …")
             field(item, "description")
+            if "verification" in item:
+                require(item["verification"] in ("observed", "target"),
+                        "Verification must be observed or target")
         require(len({item["id"] for item in criteria}) == len(criteria), "Duplicate acceptance criterion")
         sizes = obj.get("sandbox_sizes", {})
         require(isinstance(sizes, dict) and set(sizes) <= LEAD_SANDBOX_TASKS

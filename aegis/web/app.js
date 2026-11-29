@@ -6,7 +6,7 @@ const stages = [["research", "Research"], ["architecture", "Architecture"], ["de
 const names = { ...Object.fromEntries(stages), lead: "Lead Agent", development: "Developer",
   qa: "QA Engineer", deploy: "Release Engineer", review: "Reviewers", specialist: "Specialists" };
 const labels = { queued: "Queued", running: "Running", retrying: "Retried", completed: "Completed",
-  failed: "Failed", cancelled: "Cancelled", budget_paused: "Budget paused", paused: "Paused",
+  failed: "Failed", cancelled: "Cancelled", budget_paused: "Budget paused", blocked: "Blocked", paused: "Paused",
   passed: "Passed", ready: "Ready", pending: "Pending" };
 const state = { workspace: null, project: null, session: null, route: "", tab: "map",
   engine: null, csrf: "", refreshing: false, toast: null, scope: {}, telemetry: null, signature: "" };
@@ -155,7 +155,7 @@ function setupTermHelp() {
 function badge(value, text) {
   const normalized = String(value || "pending").toLowerCase();
   const type = ["success", "completed", "passed", "ready"].includes(normalized) ? "good"
-    : normalized === "failed" ? "error" : ["retrying", "retried", "cancelled", "budget_paused", "paused"].includes(normalized) ? "warn"
+    : normalized === "failed" ? "error" : ["retrying", "retried", "cancelled", "budget_paused", "blocked", "paused"].includes(normalized) ? "warn"
       : ["running", "queued"].includes(normalized) ? "active" : "";
   return node("span", { class: "badge " + type }, text || labels[normalized] || value || "Idle");
 }

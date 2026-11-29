@@ -355,7 +355,7 @@ function sessionPage(session) {
       : session.state === "budget_paused" ? button("Resume session", control("retry"), "quiet")
       : ["failed", "cancelled"].includes(session.state) && button("Retry", control("retry"), "quiet"),
       !active && button("New session", () => startSession(session.project_id), "quiet")), "session-heading"),
-    session.state === "budget_paused" && node("p", { class: "notice", role: "status" }, session.error),
+    ["budget_paused", "blocked"].includes(session.state) && node("p", { class: "notice", role: "status" }, session.error),
     node("section", { class: "inspection", "aria-label": "Session views" }, tabs,
       node("div", { id: "session-panel", class: "tab-content" + (state.tab === "map" ? " map-panel" : ""),
         role: "tabpanel", "aria-labelledby": "tab-" + state.tab }, panels[state.tab](session)))];

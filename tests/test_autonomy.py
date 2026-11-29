@@ -201,9 +201,9 @@ class AutonomyTest(unittest.TestCase):
         plan = copy.deepcopy(demo.EXAMPLES["lead"])
         plan["stages"]["qa"] = "Verify the local board and measure the hosted page."
         plan["crew_notes"] = {"qa": "Measure the actual hosted page when it is available."}
-        plan["criteria"] = [plan["criteria"][0], {"id": "AC2", "description": "Measure hosted page load time."}]
+        plan["criteria"] = plan["criteria"][:1]
         qa_plan = copy.deepcopy(demo.EXAMPLES["qa"])
-        qa_plan["checks"] = [qa_plan["checks"][0], {"criterion": "AC2", "evidence": "Hosted measurement pending."}]
+        qa_plan["checks"] = qa_plan["checks"][:1]
         note = "Verify the local board now. Defer hosted verification until the page is available and report it as not run."
         qa_notes = []
 
@@ -222,9 +222,9 @@ class AutonomyTest(unittest.TestCase):
             self.assertEqual(data["evidence"]["exitCode"], 0)
             if not notes:
                 lead.chat(sid, note, handoff=True)
-                return {"passed": False, "checks": ["Hosted evidence missing"], "feedback": "AC2 is required for this run."}
+                return {"passed": False, "checks": ["Hosted scope unclear"], "feedback": "Clarify the hosted scope."}
             self.assertEqual(notes, [note])
-            return {"passed": True, "checks": ["Local board verified", "AC2 not run"], "feedback": "Local QA complete."}
+            return {"passed": True, "checks": ["Local board verified", "Hosted check not run"], "feedback": "Local QA complete."}
 
         approved = {"lead": plan, "development": demo.EXAMPLES["development"]}
         with patch.object(lead, "ask_model", side_effect=model):
@@ -235,4 +235,82 @@ class AutonomyTest(unittest.TestCase):
         gate = lead.store.row("SELECT state,details FROM gates WHERE session_id=? AND stage='qa'", (sid,))
         self.assertEqual(gate["state"], "passed")
         self.assertEqual(gate["details"]["attempt"], 2)
-        self.assertIn("AC2 not run", gate["details"]["review"]["checks"])
+        self.assertIn("Hosted check not run", gate["details"]["review"]["checks"])
+
+
+    def test_required_target_verification_blocks_before_development(self):
+        docker = test_workspace.DockerFixture()
+        lead = self.lead(docker)
+        project = lead.create_project("Target verification fixture")
+        plan = copy.deepcopy(demo.EXAMPLES["lead"])
+        plan["criteria"][0]["verification"] = "target"
+
+        with patch.dict(demo.EXAMPLES, {"lead": plan}):
+            sid = lead.launch(project["id"], "", sample=True)
+            result = test_workspace.WorkspaceTest.completed(lead, sid)
+
+        self.assertEqual((result["state"], result["stage"]), ("blocked", "development"))
+        gate = result["gates"][-1]
+        self.assertEqual(gate["state"], "blocked")
+        self.assertEqual(gate["details"]["checks"], [{"criterion": "AC1", "status": "blocked"}])
+        self.assertFalse(any(agent["role"] == "development" for agent in result["agents"]))
+        self.assertEqual(docker.executions, [])
+
+    def test_development_reviewer_blocks_a_legacy_plan_with_an_unavailable_prerequisite(self):
+        docker = test_workspace.DockerFixture()
+        lead = self.lead(docker)
+        project = lead.create_project("Missing prerequisite fixture")
+        ask = lead.ask_model
+
+        def model(session, role, data, agent, until, sample, **options):
+            if role == "review" and data["stage"] == "development":
+                return {"passed": False, "blocked_criteria": ["AC1"], "checks": ["External dependency unavailable"],
+                        "feedback": "AC1 requires an environment outside the submitted build."}
+            return ask(session, role, data, agent, until, sample, **options)
+
+        with patch.object(lead, "ask_model", side_effect=model):
+            sid = lead.launch(project["id"], "", sample=True)
+            result = test_workspace.WorkspaceTest.completed(lead, sid)
+
+        self.assertEqual((result["state"], result["stage"]), ("blocked", "development"))
+        self.assertEqual(result["gates"][-1]["details"]["checks"], [{"criterion": "AC1", "status": "blocked"}])
+        attempts = [agent for agent in result["agents"] if agent["stage"] == "development"]
+        self.assertEqual([(agent["role"], agent["status"]) for agent in attempts],
+                         [("development", "Success"), ("review", "Blocked")])
+        self.assertEqual(docker.executions, ["deploy"])
+
+    def test_qa_approval_requires_complete_citations_from_the_current_run(self):
+        report = {"AC1": "Created task retained after reload.", "AC2": "Itinerary schedule expanded."}
+
+        class Docker(test_workspace.DockerFixture):
+            def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
+                for line in report.values():
+                    log(line)
+                return super().execute(name, workspace, role, source, checks, timeout, log, resources=resources)
+
+        lead = self.lead(Docker())
+        project = lead.create_project("Observed results fixture")
+        sid = lead.store.session(project["id"], "Verify the local board.", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        plan = copy.deepcopy(demo.EXAMPLES["lead"])
+        for item in plan["criteria"][:2]:
+            item["verification"] = "observed"
+        attempts = iter(({"AC1": report["AC1"]}, {**report, "AC2": "Invented runtime result."}, report))
+
+        def model(session, role, data, agent, until, sample, **options):
+            if role == "qa":
+                return demo.EXAMPLES["qa"]
+            for line in report.values():
+                self.assertIn(line, data["evidence"]["runtime_output"]["text"])
+            return {"passed": True, "checks": ["Checked the runner output"], "feedback": "Verified.",
+                    "observations": next(attempts)}
+
+        approved = {"lead": plan, "development": demo.EXAMPLES["development"]}
+        with patch.object(lead, "ask_model", side_effect=model):
+            lead.run_stage(session, lead.repo.checkout(session), "qa", approved, {}, True, None)
+
+        gate = lead.store.row("SELECT state,details FROM gates WHERE session_id=? AND stage='qa'", (sid,))
+        self.assertEqual(gate["state"], "passed")
+        self.assertEqual(gate["details"]["attempt"], 3)
+        self.assertEqual(gate["details"]["review"]["observations"], report)

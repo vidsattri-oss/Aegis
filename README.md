@@ -293,6 +293,8 @@ Each role receives its own Project playbook. An agent can propose a technique fo
 
 **Deep Research** in Execution (`deep_research` in the CLI settings) uses the approved acceptance criteria to guide up to six evidence rounds per attempt. Aegis retains support backed by exact excerpts from fetched official sources, targets gaps in subsequent rounds, and records progress in Telemetry. The research handoff names the remaining gaps for independent review. The loop stops when coverage is complete, when two rounds add no evidence after a source is verified, or when it reaches the existing stage deadline or round limit. [Autoresearch program](https://github.com/karpathy/autoresearch/blob/master/program.md)
 
+Acceptance criteria that require runtime evidence identify the verification scope. For a criterion marked `observed`, the QA reviewer cites the current sandbox output for that criterion. A criterion marked `target` requires the real system outside the submitted runnable build and blocks the session before Development in the local runner. Reviewers can also block Development or Testing by naming an approved criterion and its unavailable prerequisite.
+
 If an application fails its sandbox QA checks after passing the build gate, the Lead gives Development one repair round with the failing candidate and diagnostics. It checkpoints the request in Git, has the amended build independently reviewed, and reruns the same QA plan before release. Transport errors and timeouts follow the normal stage retry path.
 
 ## Runtime and data
