@@ -499,6 +499,21 @@ class Lead:
         require(result, "Session does not exist")
         return result
 
+    def build_draft(self, session_id):
+        self.get(session_id)
+        return {"prompt": self.store.setting("build_draft." + session_id, (
+            "Build a runnable local deliverable for this project. Verify its normal user workflows in the local "
+            "sandbox and report the observed results. Keep external target checks pending."
+        ))}
+
+    def save_build_draft(self, session_id, prompt):
+        self.get(session_id)
+        require(isinstance(prompt, str) and 1 <= len(prompt.strip()) <= 16_000, "Enter a build brief up to 16,000 characters")
+        require(not INJECT.search(prompt), "Build brief contains a disallowed instruction pattern")
+        prompt = self.store.redact(prompt.strip())
+        self.store.set("build_draft." + session_id, prompt)
+        return {"prompt": prompt}
+
     def check(self, session_id, until=None):
         if self.closed.is_set() or (session_id is not None and self.get(session_id)["cancellation"]):
             raise Cancelled("Session stopped at a safe boundary")

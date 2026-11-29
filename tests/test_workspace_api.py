@@ -79,6 +79,32 @@ class WorkspaceAPITest(unittest.TestCase):
             with workspace_lock(self.data):
                 self.fail("Two writers acquired the workspace lock")
 
+    def test_saved_build_draft_preserves_the_parent_and_does_not_launch(self):
+        project = self.remote.create("Follow-up fixture")
+        original = "Assess a separate hosted project once target evidence is available."
+        sid = self.lead.store.session(project["id"], original, {"kind": "demo"})
+        self.lead.store.update(sid, state="blocked", stage="qa")
+        second = self.lead.store.session(project["id"], "Separate session.", {"kind": "demo"})
+        endpoint = f"/api/sessions/{sid}/build-draft"
+        starter = self.remote.request(endpoint)["prompt"]
+        self.assertIn("local deliverable", starter)
+        self.assertNotIn(original, starter)
+
+        self.assertEqual(self.post(endpoint, {"prompt": ""})[0], 400)
+        self.assertEqual(self.post(endpoint, {"prompt": " " * 16_001})[0], 400)
+        brief = "Build a local planner with a task board and verify it in the browser."
+        self.assertEqual(self.post(endpoint, {"prompt": " " + brief + " "})[0], 200)
+        reopened = cli.RemoteWorkspace(int(self.port))
+        self.assertEqual(reopened.request(endpoint), {"prompt": brief})
+        self.assertEqual(reopened.request(f"/api/sessions/{second}/build-draft")["prompt"], starter)
+        self.assertEqual(self.request("/api/sessions/ffffffffffffffff/build-draft")[0], 400)
+
+        self.assertEqual(self.lead.get(sid)["prompt"], original)
+        self.assertEqual(self.lead.get(sid)["state"], "blocked")
+        sessions = reopened.sessions(project["id"])
+        self.assertEqual({session["id"] for session in sessions}, {sid, second})
+        self.assertEqual(self.docker.executions, [])
+
     def test_remote_cli_runs_a_session_and_reads_its_attempts_and_build(self):
         project = json.loads(self.command("new-project", "Practice", "--json")[0])
         self.assertIn("Practice", self.command("projects")[0])

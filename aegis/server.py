@@ -29,7 +29,7 @@ ASSETS = {"/": ("index.html", "text/html; charset=utf-8"),
           "/agent-portraits.png": ("agent-portraits.png", "image/png")}
 PROJECT = re.compile(r"/api/projects/([0-9a-f]{16})/sessions\Z")
 PROJECT_BUDGET = re.compile(r"/api/projects/([0-9a-f]{16})/budget\Z")
-SESSION = re.compile(r"/api/sessions/([0-9a-f]{16})(?:/(agents|telemetry|messages|build|preview|cancel|retry|publish))?"
+SESSION = re.compile(r"/api/sessions/([0-9a-f]{16})(?:/(agents|telemetry|messages|build|preview|cancel|retry|publish|build-draft))?"
                      r"(?:/([0-9a-f]{16}))?\Z")
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; "
        "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'")
@@ -137,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/workspace":
             self.json({"csrf": self.server.csrf, "workspace_id": lead.workspace, "projects": store.projects(),
                        "provider": lead.provider(), "memory": store.memory_health(),
-                       "capabilities": {"github_projects": True, "project_budgets": True, "verify_build": True,
+                       "capabilities": {"github_projects": True, "project_budgets": True, "verify_build": True, "build_draft": True,
                                         "github_racedays": True, "raceday_budgets": True}})
         elif path == "/api/extensions":
             self.json(lead.extensions())
@@ -193,6 +193,8 @@ class Handler(BaseHTTPRequestHandler):
                 question = int(query.get("reply_to", [0])[0])
                 require(0 < question < 2 ** 63, "Invalid message identifier")
                 self.json({"reply": store.chat_reply(session_id, question)})
+            elif action == "build-draft" and not agent_id:
+                self.json(lead.build_draft(session_id))
             elif action == "build" and not agent_id:
                 session = lead.get(session_id)
                 if not session["bundle"] or session["state"] != "completed":
@@ -295,7 +297,9 @@ class Handler(BaseHTTPRequestHandler):
             session_id, action, agent_id = match.groups()
             if agent_id:
                 raise HTTPFailure(404, "Unknown workspace endpoint")
-            if action == "messages":
+            if action == "build-draft":
+                self.json(lead.save_build_draft(session_id, data.get("prompt")))
+            elif action == "messages":
                 question = lead.chat(session_id, data.get("text"), handoff=data.get("handoff") is True)
                 self.json({"queued": True, "message_id": question}, 202)
             elif action == "cancel":

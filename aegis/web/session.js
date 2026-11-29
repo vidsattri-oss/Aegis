@@ -357,8 +357,9 @@ function sessionPage(session) {
       : session.state === "budget_paused" ? button("Resume session", control("retry"), "quiet")
       : blockedBuild ? button("Retry build", control("retry"), "quiet")
       : ["failed", "cancelled"].includes(session.state) && button("Retry", control("retry"), "quiet"),
-      !active && button(blockedAssessment ? "Verify a new build" : "New session",
-        () => startSession(session.project_id, false, blockedAssessment), "quiet")), "session-heading"),
+      !active && (blockedAssessment
+        ? button("Verify a new build", (event) => perform(() => openBuildDraft(session), event), "quiet")
+        : button("New session", () => startSession(session.project_id), "quiet"))), "session-heading"),
     ["budget_paused", "blocked"].includes(session.state) && node("p", { class: "notice", role: "status" }, session.error),
     node("section", { class: "inspection", "aria-label": "Session views" }, tabs,
       node("div", { id: "session-panel", class: "tab-content" + (state.tab === "map" ? " map-panel" : ""),

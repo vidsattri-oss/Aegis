@@ -239,23 +239,26 @@ function field(label, element) {
   return node("label", {}, label, element);
 }
 
-function formDialog(title, fields, submitText, submit, wide = false) {
+function formDialog(title, fields, submitText, submit, wide = false, saveDraft = null) {
   const error = node("p", { class: "error-text", role: "alert", hidden: true });
   const submitButton = node("button", { class: "button primary", type: "submit" }, submitText);
-  const form = node("form", { class: "fields" }, fields, error, actions(submitButton,
+  const draftButton = saveDraft && node("button", { class: "button quiet", type: "submit" }, "Save draft");
+  const submitButtons = draftButton ? [submitButton, draftButton] : [submitButton];
+  const form = node("form", { class: "fields" }, fields, error, actions(...submitButtons,
     button("Cancel", () => $("#dialog").close(), "quiet")));
   form.addEventListener("submit", async (event) => {
     event.preventDefault();
-    submitButton.disabled = true;
+    const handler = draftButton && event.submitter === draftButton ? saveDraft : submit;
+    submitButtons.forEach((control) => { control.disabled = true; });
     error.hidden = true;
     try {
-      await submit(Object.fromEntries(new FormData(form)));
+      await handler(Object.fromEntries(new FormData(form)));
       $("#dialog").close();
     } catch (failure) {
       error.textContent = failure.message;
       error.hidden = false;
     } finally {
-      submitButton.disabled = false;
+      submitButtons.forEach((control) => { control.disabled = false; });
     }
   });
   openDialog(title, form, wide);
@@ -568,7 +571,7 @@ async function executionSettings(event) {
   }, event);
 }
 
-function startSession(project, sample = false, verifyBuild = false) {
+function startSession(project, sample = false) {
   const create = async ({ verification, ...data }) => {
     if (verification === "build" && !state.workspace.capabilities?.verify_build) {
       throw new Error("Restart Aegis to use build verification.");
@@ -586,9 +589,34 @@ function startSession(project, sample = false, verifyBuild = false) {
     field("Brief for the lead agent", node("textarea", { rows: 7, name: "prompt", required: true, maxlength: 16000,
       placeholder: "Describe the software, constraints, and what should work when it’s ready." })),
     field("Verification scope", node("select", { name: "verification" },
-      node("option", { value: "request", selected: !verifyBuild }, "All requested checks"),
-      node("option", { value: "build", selected: verifyBuild }, "Built deliverable"))),
+      node("option", { value: "request" }, "All requested checks"),
+      node("option", { value: "build" }, "Built deliverable"))),
   ], "Start session", create);
+}
+
+async function openBuildDraft(session) {
+  if (!state.workspace.capabilities?.build_draft) {
+    throw new Error("Restart Aegis to use build drafts.");
+  }
+  const endpoint = "/api/sessions/" + session.id + "/build-draft";
+  const { prompt } = await api(endpoint);
+  const brief = node("textarea", { rows: 7, name: "prompt", required: true, maxlength: 16000 });
+  brief.value = prompt;
+  const save = (data) => api(endpoint, { prompt: data.prompt });
+
+  formDialog("Verify a new build", [
+    muted("Built deliverable · External checks stay pending"),
+    field("Build brief", brief),
+    node("details", {}, node("summary", {}, "Original request for reference"), node("p", {}, session.prompt)),
+  ], "Start build", async (data) => {
+    const draft = await save(data);
+    const result = await api("/api/projects/" + session.project_id + "/sessions",
+      { prompt: draft.prompt, verify_build: true });
+    location.hash = sessionURL(session.project_id, result.id);
+  }, false, async (data) => {
+    await save(data);
+    notify("Build draft saved.");
+  });
 }
 
 async function perform(operation, event) {
