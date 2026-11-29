@@ -334,6 +334,38 @@ class AutonomyTest(unittest.TestCase):
                          [("development", "Success"), ("review", "Blocked")])
         self.assertEqual(docker.executions, ["deploy"])
 
+    def test_planning_reviewer_reassesses_a_request_for_future_execution(self):
+        docker = test_workspace.DockerFixture()
+        lead = self.lead(docker)
+        project = lead.create_project("Stage review fixture")
+        ask = lead.ask_model
+        decisions = []
+
+        def model(session, role, data, agent, until, sample, **options):
+            if role == "review" and data["stage"] == "lead":
+                self.assertIn("Review the plan", data["review_scope"])
+                self.assertIn("Source is a Development deliverable", agent["persona"])
+                self.assertNotIn("exitCode", data["evidence"])
+                decisions.append(data.get("review_correction"))
+                if len(decisions) == 1:
+                    return {"passed": False, "checks": ["Execution results absent"], "feedback": "Show implemented source.",
+                            "rejection_basis": "future_stage"}
+                self.assertIn("current stage", data["review_correction"])
+            if role == "review" and data["stage"] == "qa":
+                self.assertIn("observed sandbox execution", data["review_scope"])
+                self.assertEqual(data["evidence"]["exitCode"], 0)
+            return ask(session, role, data, agent, until, sample, **options)
+
+        with patch.object(lead, "ask_model", side_effect=model):
+            sid = lead.launch(project["id"], "", sample=True, verify_build=True)
+            result = test_workspace.WorkspaceTest.completed(lead, sid)
+
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(len(decisions), 2)
+        self.assertEqual([agent["number"] for agent in result["agents"]
+                          if agent["stage"] == "lead" and agent["role"] == "lead"], [1])
+        self.assertEqual(len(lead.store.rows("SELECT id FROM events WHERE kind='review_scope_conflict'")), 1)
+
     def test_qa_approval_requires_complete_citations_from_the_current_run(self):
         report = {"AC1": "Created task retained after reload.", "AC2": "Itinerary schedule expanded."}
 

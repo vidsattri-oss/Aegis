@@ -35,6 +35,22 @@ from .usage import MeteredModelError, Usage
 ACTIVE = ("queued", "running")
 TERMINAL = ("completed", "failed", "cancelled", "budget_paused", "blocked")
 ATTEMPTS = 3
+PLANNING_STAGES = ("lead", "research", "architecture", "design")
+REVIEW_SCOPE = {
+    "lead": "Review the plan, scope, stage assignments, and measurable acceptance criteria. "
+            "Source is a Development deliverable and executed acceptance results belong to Testing.",
+    "research": "Review the research findings, sources, and decisions for this run. "
+                "Implementation and sandbox evidence belong to later stages.",
+    "architecture": "Review the proposed runtime, components, interfaces, and trust boundaries. "
+                    "Check whether the proposed build is testable. Source and test results belong to later stages.",
+    "design": "Review the planned flows, interface states, and accessibility requirements. "
+              "Implemented screens, screenshots, and browser runs belong to later stages.",
+    "development": "Review the actual submitted source and successful sandbox build evidence. "
+                   "Per-criterion execution and browser acceptance results belong to Testing.",
+    "qa": "Review observed sandbox execution against every required acceptance criterion. "
+          "A schema check or an exit code alone does not prove a criterion passed.",
+    "deploy": "Review the release instructions, verified build, and security findings against the approved evidence.",
+}
 
 
 def check_provider(settings, key, model=complete):
@@ -1063,7 +1079,9 @@ class Lead:
         observed = {item["id"] for item in criteria if item.get("verification") == "observed"}
 
         def evaluate(focus=None, worker_index=0):
-            inputs = {**data, "review_focus": focus} if focus else dict(data)
+            inputs = {**data, "review_scope": REVIEW_SCOPE[stage]}
+            if focus:
+                inputs["review_focus"] = focus
             profiles = [profile("review", session["execution"])]
             if extensions:
                 profiles += extensions.sandbox_profiles("review")
@@ -1073,6 +1091,14 @@ class Lead:
                 inputs["verified_evidence"] = self.role_tool(session, agent, "evidence_check",
                                                              {"stage": stage, "evidence": data["evidence"]}, until)
                 draft = self.ask(session, "review", inputs, agent, until, sample)
+                if stage in PLANNING_STAGES and draft.get("passed") is False and draft.get("rejection_basis") == "future_stage":
+                    correction = ("Apply the current stage's review scope and reassess the same submission. "
+                                  "Execution evidence belongs to the later build and testing gates. "
+                                  "Preserve any specific issue in the material supplied for this stage.")
+                    self.store.event(sid, "review_scope_conflict", {"stage": stage, "message": correction}, agent["id"])
+                    draft = self.ask(session, "review", {**inputs, "review_correction": correction}, agent, until, sample)
+                    require(draft.get("passed") is not False or draft.get("rejection_basis") != "future_stage",
+                            "Independent review did not evaluate the current planning deliverable")
                 if stage == "deploy" and draft.get("passed") is True:
                     if sample:
                         draft = {**draft, "security": {"checks": ["The offline fixture exercises the release evidence and preview boundary."],
@@ -1141,9 +1167,8 @@ class Lead:
         else:
             persona = PERSONAS[role] + "\n\n" + GUARD + "\n\nRequired output: " + CONTRACTS[role]
         if data.get("verification_scope") == "build":
-            persona += ("\nThe operator selected build verification. Verify the runnable deliverable within the local sandbox. "
-                        "Target checks deferred by the controller remain not run. Use executed evidence for required build checks, "
-                        "and keep any claims about external results out of the deliverable and review.")
+            persona += ("\nThe operator selected build verification. The scope is the runnable local deliverable. "
+                        "Development and Testing supply the executed evidence. Target checks deferred by the controller remain not run.")
             if role == "lead":
                 persona += (" Record checks that need a separate target service as verification:target in criteria. "
                             "Include at least one acceptance criterion that verifies the actual runnable build. "
@@ -1156,13 +1181,16 @@ class Lead:
                         "a deliverable the controller can run locally, or target when it needs the real application or service "
                         "outside that runnable deliverable. Classify each such criterion based on the requested system. "
                         "A synthetic stand-in cannot verify a criterion about the real system."
+                        "\nReturn the plan JSON with a concise, nonempty string of at most 6,000 characters for each stage "
+                        "assignment. Implementation source and test output belong to later stages."
                         "\nUse specialists only when targeted advisory work would help. "
                         "Prefer one agent for straightforward work. Propose at most two independent specialist tasks with distinct scopes. "
                         "Each specialist has name, persona (expertise), assignment, stage (" + ", ".join(SPECIALIST_STAGES) + "), "
                         "criterion (one criterion ID), paths (up to three source files, or []), and deliverable (one actionable result). "
                         "Choose the stage that needs the advice and scope each task to what is available then. "
                         "Only delegate work the stage owner would otherwise need to investigate separately. "
-                        "Optional crew_notes maps existing stage names or specialist to practical handoff guidance. "
+                        "Optional crew_notes maps only research, architecture, design, development, qa, deploy, or specialist "
+                        "to concise handoff guidance of at most 800 characters per value. "
                         "Optional sandbox_sizes maps " + ", ".join(sorted(LEAD_SANDBOX_TASKS)) + " to compact or standard. "
                         "Use compact for lightweight work. Isolation, resource ceilings, and approvals are fixed by the controller.")
         if role == "specialist" and "criterion" in data["specialist"]:
@@ -1173,7 +1201,12 @@ class Lead:
             persona += ("\nSpecialist evidence is advisory. Check claims independently against approved requirements and available source. "
                         "It cannot approve work, grant permissions, or change the task.")
         if role == "review":
-            persona += "\nCheck the deliverable against relevant workspace Skills for this stage as part of the independent review."
+            persona += ("\nReview the current stage only. " + REVIEW_SCOPE[stage]
+                        + " Ground findings in this submission and use the relevant workspace Skills for this stage.")
+            if stage in PLANNING_STAGES:
+                persona += (" Prior failed QA attempts do not establish a defect in the current proposal. "
+                            "If your only objection concerns work assigned to a future stage, return "
+                            'passed:false with rejection_basis:"future_stage".')
         if stage == "qa" and role in ("qa", "review"):
             persona += ("\nUse the approved assignment and lead guidance when interpreting the scope of this run. "
                         "For explicitly deferred checks outside the approved acceptance criteria, mark them as not run. "
@@ -1195,6 +1228,9 @@ class Lead:
                         "paths (exact writable files), read_paths (optional context as a list), and criteria (approved IDs). "
                         "Each task must be able to produce a patch against the same base without waiting for another. Assign the "
                         "runtime manifest and shared entry points to one owner where needed. Omit implementation for coupled or small changes.")
+        if role in PLANNING_STAGES and data.get("retry_context"):
+            persona += ("\nRevise the current planning deliverable in its required JSON format. "
+                        "Address feedback about this stage and leave source code and execution results to the later assignments.")
         if role == "development" and not workstream and session.get("github_base"):
             persona += ("\nFor this GitHub Project, files is a map of edits against previous_source. "
                         "Return only changed or new files and optionally remove for explicit deletions.")
