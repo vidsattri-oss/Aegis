@@ -85,6 +85,7 @@ CREATE TABLE IF NOT EXISTS events (
  time TEXT NOT NULL, kind TEXT NOT NULL, payload TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS events_session ON events(session_id, id);
+CREATE INDEX IF NOT EXISTS events_attempt ON events(session_id, attempt_id) WHERE attempt_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS messages (
  id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES sessions(id),
  speaker TEXT NOT NULL, text TEXT NOT NULL, created TEXT NOT NULL,

@@ -85,8 +85,10 @@ class RuntimeTest(unittest.TestCase):
         origin = f"http://127.0.0.1:{port}"
         original_path = runtime.Path
         with (patch.multiple(runtime, PORT=port, ORIGIN=origin), patch.dict(sys.modules, {"playwright.sync_api": api}),
-              patch.object(runtime, "Path", side_effect=lambda name: checks if name == "/checks/journeys.json" else original_path(name))):
+              patch.object(runtime, "Path", side_effect=lambda name: checks if name == "/checks/journeys.json" else original_path(name)),
+              patch.object(runtime, "command", wraps=runtime.command) as launch):
             runtime.qa(config)
+        launch.assert_called_once_with(config)
         page.goto.assert_called_once_with(origin + "/", wait_until="domcontentloaded", timeout=9000)
         expect.return_value.to_have_title.assert_called_once_with("Fieldwork")
         expect.return_value.to_be_visible.assert_called_once()

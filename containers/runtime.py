@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+from contextlib import closing, contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -73,7 +74,22 @@ def wait_app(app):
     raise RuntimeError("Application did not respond on port 8080")
 
 
-def build(config):
+@contextmanager
+def web_app(config):
+    with subprocess.Popen(command(config), **start_arguments()) as app:
+        try:
+            wait_app(app)
+            with closing(http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)) as client:
+                client.request("GET", "/")
+                result = client.getresponse()
+                if not 200 <= result.status < 400:
+                    raise RuntimeError(f"Application root returned HTTP {result.status}")
+            yield
+        finally:
+            app.terminate()
+
+
+def build(config, *, check_web=True):
     runtime = config["runtime"]
     if runtime == "python":
         run([sys.executable, "-m", "compileall", "-q", "."])
@@ -83,20 +99,9 @@ def build(config):
                 run(["node", "--check", str(path.relative_to(WORK))], timeout=10)
     if config["mode"] == "artifact":
         run(command(config), timeout=20)
-    else:
-        with subprocess.Popen(command(config), **start_arguments()) as app:
-            try:
-                wait_app(app)
-                client = http.client.HTTPConnection("127.0.0.1", PORT, timeout=3)
-                try:
-                    client.request("GET", "/")
-                    result = client.getresponse()
-                    if not 200 <= result.status < 400:
-                        raise RuntimeError(f"Application root returned HTTP {result.status}")
-                finally:
-                    client.close()
-            finally:
-                app.terminate()
+    elif check_web:
+        with web_app(config):
+            pass
 
 
 def browser_journeys(journeys):
@@ -133,7 +138,7 @@ def browser_journeys(journeys):
 
 
 def qa(config):
-    build(config)
+    build(config, check_web=False)
     if config["runtime"] == "python":
         run([app_python(), "-c", "import sys, unittest; "
              "suite = unittest.defaultTestLoader.discover('.'); "
@@ -143,12 +148,8 @@ def qa(config):
         run(["node", "--test"])
     if config["mode"] == "web":
         suites = json.loads(Path("/checks/journeys.json").read_text())
-        with subprocess.Popen(command(config), **start_arguments()) as app:
-            try:
-                wait_app(app)
-                browser_journeys(suites)
-            finally:
-                app.terminate()
+        with web_app(config):
+            browser_journeys(suites)
     print("All execution checks passed.", flush=True)
 
 

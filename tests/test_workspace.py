@@ -1,6 +1,5 @@
 import copy
 import json
-import os
 import subprocess
 import sys
 import tempfile
@@ -16,6 +15,7 @@ from aegis import demo
 from aegis.contracts import PERSONAS, STAGES, manifest, validate
 from aegis.engine import Lead, TERMINAL, model_for_role, with_model_pool
 from aegis.integrations import fetch_source, packages, provider_settings
+from aegis.role_tools import invoke
 from aegis.repository import Repository, github_url
 from aegis.sandbox import ContainerCapacity, Docker, execution_plan, execution_policy, session_profile, profile
 
@@ -65,20 +65,7 @@ class DockerFixture:
     @contextmanager
     def role(self, name, workspace, role, timeout, *, resources=None):
         self.names.append((name, role))
-        yield lambda tool, arguments, remaining: self.invoke_in_worker(role, tool, arguments, remaining)
-
-    @staticmethod
-    def invoke_in_worker(role, tool, arguments, timeout):
-        output = subprocess.run([sys.executable, str(ROOT / "containers" / "role.py"), role],
-                                input=json.dumps({"tool": tool, "arguments": arguments}) + "\n", text=True, capture_output=True, check=True,
-                                env={**os.environ, "PYTHONPATH": str(ROOT)}, timeout=timeout)
-        ready, content = output.stdout.split("\n", 1)
-        if ready != "READY":
-            raise AssertionError("Worker handshake failed")
-        answer = json.loads(content)
-        if error := answer.get("error"):
-            raise ValueError(error)
-        return answer["result"]
+        yield lambda tool, arguments, remaining: invoke(role, tool, arguments)
 
     def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
         self.executions.append(role)
@@ -510,7 +497,7 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual({item["role"] for item in events}, {"development"})
         self.assertTrue(any(item["tool"] == "role.source_check" for item in events))
         with self.assertRaisesRegex(ValueError, "outside this role"):
-            DockerFixture.invoke_in_worker("design", "source_check", {}, 12)
+            invoke("design", "source_check", {})
 
     def test_memory_deduplicates_reinforces_and_keeps_proven_links(self):
         lead = self.lead(DockerFixture())
