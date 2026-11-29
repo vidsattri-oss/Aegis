@@ -82,9 +82,13 @@ class WorkspaceAPITest(unittest.TestCase):
     def test_remote_cli_runs_a_session_and_reads_its_attempts_and_build(self):
         project = json.loads(self.command("new-project", "Practice", "--json")[0])
         self.assertIn("Practice", self.command("projects")[0])
-        sid = json.loads(self.command("run", "--demo", "--detach", "--project", "Practice", "--json")[0])["id"]
+        endpoint = f"/api/projects/{project['id']}/sessions"
+        self.assertEqual(self.post(endpoint, {"sample": True, "verify_build": "yes"})[0], 400)
+        sid = json.loads(self.command("run", "--demo", "--verify-build", "--detach", "--project", "Practice", "--json")[0])["id"]
         result = test_workspace.WorkspaceTest.completed(self.lead, sid)
         self.assertEqual(result["state"], "completed", result["error"])
+        self.assertTrue(result["verify_build"])
+        self.assertIn("Built deliverable", self.command("status", sid)[0])
         path = f"/api/sessions/{sid}"
         attempt = result["agents"][0]["id"]
         agent_url = f"{path}/agents/{attempt}"

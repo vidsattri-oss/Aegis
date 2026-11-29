@@ -568,9 +568,12 @@ async function executionSettings(event) {
   }, event);
 }
 
-function startSession(project, sample = false) {
-  const create = async (data) => {
-    const result = await api("/api/projects/" + project + "/sessions", data);
+function startSession(project, sample = false, verifyBuild = false) {
+  const create = async ({ verification, ...data }) => {
+    if (verification === "build" && !state.workspace.capabilities?.verify_build) {
+      throw new Error("Restart Aegis to use build verification.");
+    }
+    const result = await api("/api/projects/" + project + "/sessions", { ...data, verify_build: verification === "build" });
     location.hash = sessionURL(project, result.id);
   };
   if (sample) return perform(() => create({ sample: true }));
@@ -582,6 +585,9 @@ function startSession(project, sample = false) {
   formDialog("New session", [
     field("Brief for the lead agent", node("textarea", { rows: 7, name: "prompt", required: true, maxlength: 16000,
       placeholder: "Describe the software, constraints, and what should work when it’s ready." })),
+    field("Verification scope", node("select", { name: "verification" },
+      node("option", { value: "request", selected: !verifyBuild }, "All requested checks"),
+      node("option", { value: "build", selected: verifyBuild }, "Built deliverable"))),
   ], "Start session", create);
 }
 
@@ -704,6 +710,12 @@ function projectPage() {
         node("p", { class: "muted" }, "Start a session to send the lead agent your brief."))];
 }
 
+function targetChecks(session) {
+  const checks = session.plan?.target_checks || [];
+  return checks.length > 0 && [node("h3", {}, "External checks · Not run"),
+    list(checks.map(({ id, description }) => id + " · " + description))];
+}
+
 function summaryPanel(session) {
   const decisions = session.gates.flatMap((gate) => (gate.artifact?.decisions || []).map((item) => stageNames[gate.stage] + " · " + item));
   return [facts([["Branch", code(session.branch)], ["Status", badge(session.state)],
@@ -712,8 +724,9 @@ function summaryPanel(session) {
     node("h3", {}, "Session brief"), node("p", {}, session.prompt),
     session.plan && [node("h3", {}, "Planning"), node("p", { class: "muted" }, session.plan.summary),
       list(stages.map(([id, name]) => name + " · " + session.plan.stages[id])),
-      node("h3", {}, "Acceptance criteria"), list(session.plan.criteria.map((item) => item.id + " · " + item.description))],
-    decisions.length > 0 && [node("h3", {}, "Decisions"), list(decisions)]];
+      node("h3", {}, session.verify_build ? "Build acceptance criteria" : "Acceptance criteria"),
+      list(session.plan.criteria.map((item) => item.id + " · " + item.description))],
+    targetChecks(session), decisions.length > 0 && [node("h3", {}, "Decisions"), list(decisions)]];
 }
 
 function localPreviewURL(value) {
@@ -796,7 +809,7 @@ function outputPanel(session) {
     node("div", { class: "term-label" }, node("h3", {}, "Approved build"), termHelp("release")),
     session.bundle && anchor("Download build", "/api/sessions/" + session.id + "/build"),
     session.bundle && node("code", { class: "output-path" }, session.bundle),
-    list(release?.artifact?.instructions || []), securityPanel];
+    list(release?.artifact?.instructions || []), targetChecks(session), securityPanel];
 }
 
 async function refresh(force = false) {

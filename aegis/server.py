@@ -137,7 +137,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/workspace":
             self.json({"csrf": self.server.csrf, "workspace_id": lead.workspace, "projects": store.projects(),
                        "provider": lead.provider(), "memory": store.memory_health(),
-                       "capabilities": {"github_projects": True, "project_budgets": True,
+                       "capabilities": {"github_projects": True, "project_budgets": True, "verify_build": True,
                                         "github_racedays": True, "raceday_budgets": True}})
         elif path == "/api/extensions":
             self.json(lead.extensions())
@@ -288,7 +288,9 @@ class Handler(BaseHTTPRequestHandler):
             require(set(data) == {"budget_usd"}, "Provide budget_usd to set or clear the limit")
             self.json(lead.budget(match[1], data["budget_usd"]))
         elif match := PROJECT.fullmatch(path):
-            self.json({"id": lead.launch(match[1], data.get("prompt"), sample=data.get("sample") is True)}, 202)
+            sid = lead.launch(match[1], data.get("prompt"), sample=data.get("sample") is True,
+                              verify_build=data.get("verify_build", False))
+            self.json({"id": sid}, 202)
         elif match := SESSION.fullmatch(path):
             session_id, action, agent_id = match.groups()
             if agent_id:

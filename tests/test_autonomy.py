@@ -1,4 +1,5 @@
 import copy
+import json
 import threading
 import time
 import unittest
@@ -7,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
+from zipfile import ZipFile
 
 import test_workspace
 from aegis import demo
@@ -255,6 +257,42 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(gate["details"]["checks"], [{"criterion": "AC1", "status": "blocked"}])
         self.assertFalse(any(agent["role"] == "development" for agent in result["agents"]))
         self.assertEqual(docker.executions, [])
+
+    def test_build_scope_runs_qa_and_reports_target_checks_without_approving_them(self):
+        docker = test_workspace.DockerFixture()
+        lead = self.lead(docker)
+        project = lead.create_project("Build verification fixture")
+        plan = copy.deepcopy(demo.EXAMPLES["lead"])
+        target = {"id": "AC5", "description": "Observe the planner on an existing hosted deployment."}
+        required = list(plan["criteria"])
+        plan["criteria"].append({**target, "verification": "target"})
+        plan["target_checks"] = [{**target, "status": "passed"}]
+        plan["specialists"] = [{"name": "Hosted check", "persona": "Review deployment readiness.",
+                                "assignment": "Verify the separate hosted deployment.", "stage": "qa", "criterion": "AC5",
+                                "paths": [], "deliverable": "One observed hosted result."}]
+        pending = [{**target, "status": "not_run"}]
+        ask = lead.ask_model
+
+        def model(session, role, data, agent, until, sample, **options):
+            if role == "review" and data["stage"] in ("development", "qa", "deploy"):
+                self.assertEqual(data["verification_scope"], "build")
+                self.assertEqual(data["criteria"], required)
+                self.assertEqual(data["target_checks"], pending)
+            return ask(session, role, data, agent, until, sample, **options)
+
+        with patch.dict(demo.EXAMPLES, {"lead": plan}), patch.object(lead, "ask_model", side_effect=model):
+            sid = lead.launch(project["id"], "", sample=True, verify_build=True)
+            result = test_workspace.WorkspaceTest.completed(lead, sid)
+
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertTrue(result["verify_build"])
+        self.assertEqual(result["plan"]["target_checks"], pending)
+        self.assertFalse(any(agent["role"] == "specialist" for agent in result["agents"]))
+        self.assertIn("External checks remain not run.", result["messages"][-1]["text"])
+        self.assertEqual(docker.executions, ["deploy", "qa", "deploy"])
+        with ZipFile(result["bundle"]) as archive:
+            self.assertEqual(json.loads(archive.read(".omni-build.json"))["verification"],
+                             {"scope": "build", "target_checks": pending})
 
     def test_development_reviewer_blocks_a_legacy_plan_with_an_unavailable_prerequisite(self):
         docker = test_workspace.DockerFixture()

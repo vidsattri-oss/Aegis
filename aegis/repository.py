@@ -266,12 +266,15 @@ class Repository:
                 raise RuntimeError(f"Git merge failed: {result.stderr.strip() or result.stdout.strip()}")
             return self.git(self.root, "rev-parse", "HEAD").stdout.strip()
 
-    def bundle(self, session, files, commit):
+    def bundle(self, session, files, commit, *, verification=None):
         destination = self.bundles / f"{session['id']}.zip"
         temporary = destination.with_suffix(".tmp")
         with ZipFile(temporary, "w", compression=ZIP_DEFLATED) as archive:
             for name, content in sorted(files.items()):
                 archive.writestr(safe_path(name), content)
-            archive.writestr(".omni-build.json", json.dumps({"session": session["id"], "commit": commit}, indent=2))
+            metadata = {"session": session["id"], "commit": commit}
+            if verification is not None:
+                metadata["verification"] = verification
+            archive.writestr(".omni-build.json", json.dumps(metadata, indent=2))
         temporary.replace(destination)
         return destination

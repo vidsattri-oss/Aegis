@@ -27,7 +27,7 @@ from .sandbox import ContainerCapacity, Docker, detected_capacity, execution_pla
 from .server import main as serve
 from .server import workspace_lock
 from .store import Store
-from .terminal import Terminal
+from .terminal import Terminal, terminal_text
 
 IDENTIFIER = re.compile(r"[0-9a-f]{16}\Z")
 MISSING = object()
@@ -121,8 +121,12 @@ class RemoteWorkspace:
     def provider_test(self):
         return self.request("/api/provider/test", {})
 
-    def run(self, project, prompt, sample):
-        return self.request(f"/api/projects/{project}/sessions", {"prompt": prompt, "sample": sample})["id"]
+    def run(self, project, prompt, sample, *, verify_build=False):
+        body = {"prompt": prompt, "sample": sample}
+        if verify_build:
+            require(self.about.get("capabilities", {}).get("verify_build"), "Restart Aegis to use build verification")
+            body["verify_build"] = True
+        return self.request(f"/api/projects/{project}/sessions", body)["id"]
 
     def chat(self, session, message):
         result = self.request(f"/api/sessions/{session}/messages", {"text": message})
@@ -231,8 +235,8 @@ class LocalWorkspace:
         except (ValueError, RuntimeError) as exc:
             raise ValueError(self.store.redact(str(exc))) from None
 
-    def run(self, project, prompt, sample):
-        return self.lead.launch(project, prompt, sample=sample)
+    def run(self, project, prompt, sample, *, verify_build=False):
+        return self.lead.launch(project, prompt, sample=sample, verify_build=verify_build)
 
     def chat(self, session, message):
         return self.lead.chat(session, message)
@@ -584,6 +588,10 @@ def print_status(session):
     label = SESSION_STAGES.get(session["stage"], SESSION_STAGES["lead"])
     print(f"{session['id']}  {session['state']}  {label}")
     print(f"Branch  {session['branch']}")
+    if session.get("verify_build"):
+        print("Verification  Built deliverable")
+        for check in (session.get("plan") or {}).get("target_checks", []):
+            print(f"{check['id']}  not run  {terminal_text(check['description'])}")
     if session.get("github_commit"):
         print(f"GitHub commit  {session['github_commit']}")
     if session.get("github_published"):
@@ -808,7 +816,7 @@ def run_action(args, backend):
         if not args.demo:
             configure_environment_provider(backend)
         project = project_id(backend, args.project or "Workshop demo", create=True)
-        sid = backend.run(project, prompt, args.demo)
+        sid = backend.run(project, prompt, args.demo, verify_build=args.verify_build)
         if args.detach:
             print(json.dumps({"id": sid}) if json_output else sid)
             return 0
@@ -916,6 +924,8 @@ def parser_for_cli():
             command.add_argument("prompt", nargs="?")
             command.add_argument("--prompt-file", help="Read the request from a file or '-' for stdin")
             command.add_argument("--demo", action="store_true", help="Run the bundled sample without an API key")
+            command.add_argument("--verify-build", action="store_true",
+                                 help="Verify the built deliverable and report external target checks as not run")
         if name == "new-project":
             command.add_argument("name")
             command.add_argument("--github", metavar="URL", help="GitHub HTTPS repository URL")

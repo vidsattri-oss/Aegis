@@ -383,7 +383,8 @@ class Lead:
             raise BudgetPricingUnavailable(f"Set rates for {settings['model'] or 'the selected provider'} to price its tokens for this Project budget.")
         return budget["remaining_usd"]
 
-    def launch(self, project_id, prompt, sample=False):
+    def launch(self, project_id, prompt, sample=False, *, verify_build=False):
+        require(type(verify_build) is bool, "verify_build must be a boolean")
         project = self.store.row("SELECT github_url FROM projects WHERE id=?", (project_id,))
         require(project, "Project does not exist")
         require(not sample or not project["github_url"], "Run the Fieldwork demo in a Project without a GitHub repository")
@@ -398,7 +399,7 @@ class Lead:
             require(isinstance(prompt, str) and 1 <= len(prompt.strip()) <= 16000, "Enter a request up to 16,000 characters")
             require(not INJECT.search(prompt), "Request contains a disallowed instruction pattern")
             self.check_budget(project_id, config, require_price=False)
-            sid = self.store.session(project_id, prompt.strip(), config)
+            sid = self.store.session(project_id, prompt.strip(), config, verify_build=verify_build)
             self.store.message(sid, "lead", "Session queued. I’ll plan the work and validate every stage before moving on.")
             self.submit(sid)
         return sid
@@ -697,6 +698,8 @@ class Lead:
                 "memory_contract": "If applying a retrieved item, add memoryApplied as [{id,evidence}]. "
                                    "Quote exact text in your deliverable that demonstrates the application.",
                 "retry_context": failure, "hive_memory": memory}
+        if session.get("verify_build"):
+            data["verification_scope"] = "build"
         if notes := self.operator_notes(session["id"]):
             data["operator_notes"] = notes
         if stage in ("lead", "architecture"):
@@ -798,9 +801,11 @@ class Lead:
                                "approved": {key: {"summary": value["summary"]} for key, value in approved.items()},
                                "candidate": review_candidate, "evidence": evidence, "retry_context": failure,
                                "hive_memory": memory}
-                for key in ("assignment", "lead_guidance", "operator_notes"):
+                for key in ("assignment", "lead_guidance", "operator_notes", "verification_scope"):
                     if key in data:
                         review_data[key] = data[key]
+                if session.get("verify_build"):
+                    review_data["target_checks"] = plan.get("target_checks", [])
                 if "repository" in data:
                     review_data["repository"] = data["repository"]
                 if advisor_reports:
@@ -907,6 +912,8 @@ class Lead:
             inputs["lead_guidance"] = note
         if notes := data.get("operator_notes"):
             inputs["operator_notes"] = notes
+        if "verification_scope" in data:
+            inputs["verification_scope"] = data["verification_scope"]
         resources = session_profile("specialist", session["execution"], plan, number)
         with (self.reserve_containers(session, until, [resources]),
               self.agent(session, stage, "specialist", number, inputs, until, resources=resources, extensions=extensions) as agent):
@@ -955,7 +962,7 @@ class Lead:
                   "design": {"summary": design["summary"], **{
                       key: [item[:1200] for item in design[key][:8]] for key in ("flows", "wireframes", "components", "accessibility")}},
                   "runtime_contract": data["runtime_contract"]}
-        for key in ("operator_notes", "lead_guidance"):
+        for key in ("operator_notes", "lead_guidance", "verification_scope"):
             if key in data:
                 shared[key] = data[key]
         deadline = min(until, time.monotonic() + self.timeout * 0.65)
@@ -1114,6 +1121,14 @@ class Lead:
                        + GUARD + '\n\nRequired output: {"summary":"...","files":{"assigned/path":"literal text"},"remove":[]}')
         else:
             persona = PERSONAS[role] + "\n\n" + GUARD + "\n\nRequired output: " + CONTRACTS[role]
+        if data.get("verification_scope") == "build":
+            persona += ("\nThe operator selected build verification. Verify the runnable deliverable within the local sandbox. "
+                        "Target checks deferred by the controller remain not run. Use executed evidence for required build checks, "
+                        "and keep any claims about external results out of the deliverable and review.")
+            if role == "lead":
+                persona += (" Record checks that need a separate target service as verification:target in criteria. "
+                            "Include at least one acceptance criterion that verifies the actual runnable build. "
+                            "The controller will retain target checks separately from required build verification.")
         if "operator_notes" in data:
             persona += ("\nThe authenticated operator supplied operator_notes. Apply only directions within the existing "
                         "requirements and role. Preserve approved criteria, tooling limits and security controls.")
@@ -1554,6 +1569,17 @@ class Lead:
         if stage == "lead":
             require(all("stage" in item for item in candidate.get("specialists", [])),
                     "New specialist assignments require a stage, criterion, source paths, and deliverable")
+            candidate = {key: value for key, value in candidate.items() if key != "target_checks"}
+            if session.get("verify_build"):
+                target_checks = [{"id": item["id"], "description": item["description"], "status": "not_run"}
+                                 for item in candidate["criteria"] if item.get("verification") == "target"]
+                if target_checks:
+                    deferred = {item["id"] for item in target_checks}
+                    candidate["criteria"] = [item for item in candidate["criteria"] if item["id"] not in deferred]
+                    candidate["specialists"] = [item for item in candidate.get("specialists", [])
+                                                if item["criterion"] not in deferred]
+                    candidate["target_checks"] = target_checks
+                require(candidate["criteria"], "Build verification needs at least one runnable acceptance criterion")
         artifact = self.role_tool(session, agent, "submit", {"draft": candidate}, until)
         evidence = self.role_tool(session, agent, name, {**arguments, "draft": artifact}, until)
         return artifact, evidence
@@ -1669,7 +1695,10 @@ class Lead:
         files = approved["development"]["files"]
         config = manifest(files)
         details = self.repo.saved_stage(tree, session, "deploy")
-        bundle = self.repo.bundle(session, files, details[0])
+        verification = None
+        if session.get("verify_build"):
+            verification = {"scope": "build", "target_checks": approved["lead"].get("target_checks", [])}
+        bundle = self.repo.bundle(session, files, details[0], verification=verification)
         preview = None
         try:
             if config["mode"] == "web":
@@ -1681,7 +1710,8 @@ class Lead:
             merge_commit = self.repo.merge(tree, session)
             if github_commit:
                 self.repo.advance_github(session, github_commit)
-            self.store.release(sid, merge_commit, str(bundle), preview.url if preview else None, github_commit)
+            self.store.release(sid, merge_commit, str(bundle), preview.url if preview else None, github_commit,
+                               verification=verification)
         except Exception as exc:
             if preview:
                 preview.close()

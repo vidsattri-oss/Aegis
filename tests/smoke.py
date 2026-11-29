@@ -1,4 +1,5 @@
 """Run all six demo stages against real local Docker images."""
+import json
 import sys
 import tempfile
 import time
@@ -46,7 +47,10 @@ def main():
                     {"name": "Board behavior", "assignment": "Implement board interactions and styling.",
                      "paths": ["app.js", "styles.css", "panorama.css"], "read_paths": ["index.html"], "criteria": ["AC2"]},
                 ]}
-            sid = lead.launch(project["id"], "", sample=True)
+            target_check = {"id": "AC5", "description": "Observe the board on a separate hosted deployment."}
+            demo.EXAMPLES["lead"]["criteria"] = [
+                *demo.EXAMPLES["lead"]["criteria"], {**target_check, "verification": "target"}]
+            sid = lead.launch(project["id"], "", sample=True, verify_build=True)
             deadline = time.monotonic() + 600
             while time.monotonic() < deadline:
                 session = lead.get(sid)
@@ -68,6 +72,9 @@ def main():
             assert all(agent["stage"] == "architecture" and agent["profile"]["network"] == "none" for agent in specialists)
             architecture = next(gate for gate in summary["gates"] if gate["stage"] == "architecture")
             assert [item["criterion"] for item in architecture["details"]["specialists"]] == ["AC1", "AC2"]
+            testing = next(gate for gate in summary["gates"] if gate["stage"] == "qa")
+            assert testing["details"]["evidence"]["runtime_scope"]["runner_executed_browser_journeys"]
+            assert summary["plan"]["target_checks"] == [{**target_check, "status": "not_run"}]
             release = summary["gates"][-1]["details"]
             assert release["evidence"]["security_review"]["isolation"]["network"] == "none"
             assert release["reviews"][0]["review"]["security"]["checks"]
@@ -79,6 +86,8 @@ def main():
                 assert b"data:image/webp;base64," in response.read()
             with ZipFile(session["bundle"]) as archive:
                 assert archive.testzip() is None and set(demo.FILES) <= set(archive.namelist())
+                assert json.loads(archive.read(".omni-build.json"))["verification"] == {
+                    "scope": "build", "target_checks": [{**target_check, "status": "not_run"}]}
             print("Lead plan, specialists, parallel implementation, QA repair, release security, isolated preview, and build ZIP passed.")
         finally:
             lead.close()

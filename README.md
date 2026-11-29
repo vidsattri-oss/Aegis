@@ -295,6 +295,8 @@ Each role receives its own Project playbook. An agent can propose a technique fo
 
 Acceptance criteria that require runtime evidence identify the verification scope. For a criterion marked `observed`, the QA reviewer cites the current sandbox output for that criterion. A criterion marked `target` requires the real system outside the submitted runnable build and blocks the session before Development in the local runner. Reviewers can also block Development or Testing by naming an approved criterion and its unavailable prerequisite.
 
+To validate the software Aegis builds, select **Built deliverable** in the new-session form or pass `--verify-build` to `aegis run`. The QA runner exercises the submitted build using its supported language tests or browser journeys. Separate target checks appear as `not_run` in the session and build ZIP. Choose **All requested checks** when release depends on observing target behavior. A blocked session remains an audit record and can start a new build-verification session from its dashboard.
+
 If an application fails its sandbox QA checks after passing the build gate, the Lead gives Development one repair round with the failing candidate and diagnostics. It checkpoints the request in Git, has the amended build independently reviewed, and reruns the same QA plan before release. Transport errors and timeouts follow the normal stage retry path.
 
 ## Runtime and data

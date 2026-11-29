@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS sessions (
  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), prompt TEXT NOT NULL,
  state TEXT NOT NULL DEFAULT 'queued', stage TEXT NOT NULL DEFAULT 'lead', branch TEXT NOT NULL,
  created TEXT NOT NULL, updated TEXT NOT NULL, plan TEXT, preview TEXT, bundle TEXT, error TEXT,
- cancellation INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL,
+ cancellation INTEGER NOT NULL DEFAULT 0, provider TEXT NOT NULL, verify_build INTEGER NOT NULL DEFAULT 0,
  github_base TEXT, github_commit TEXT, github_published TEXT
 );
 CREATE INDEX IF NOT EXISTS sessions_project ON sessions(project_id, created);
@@ -156,6 +156,8 @@ class Store:
                 for field in fields:
                     if field not in columns:
                         db.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
+            if "verify_build" not in {column["name"] for column in db.execute("PRAGMA table_info(sessions)")}:
+                db.execute("ALTER TABLE sessions ADD COLUMN verify_build INTEGER NOT NULL DEFAULT 0")
             if "budget_usd" not in {column["name"] for column in db.execute("PRAGMA table_info(projects)")}:
                 db.execute("ALTER TABLE projects ADD COLUMN budget_usd REAL")
             attempt_columns = {column["name"] for column in db.execute("PRAGMA table_info(attempts)")}
@@ -267,14 +269,14 @@ class Store:
                                   (hold, attempt)).rowcount > 0
         return False
 
-    def session(self, project_id, prompt, provider):
+    def session(self, project_id, prompt, provider, *, verify_build=False):
         session_id = uid()
         stamp = now()
         with self.db() as db:
-            db.execute("""INSERT INTO sessions (id,project_id,prompt,branch,created,updated,provider)
-                          VALUES (?,?,?,?,?,?,?)""",
+            db.execute("""INSERT INTO sessions (id,project_id,prompt,branch,created,updated,provider,verify_build)
+                          VALUES (?,?,?,?,?,?,?,?)""",
                        (session_id, project_id, self.redact(prompt), f"session/{project_id}/{session_id}",
-                        stamp, stamp, encode(provider)))
+                        stamp, stamp, encode(provider), verify_build))
             db.execute("INSERT INTO messages (session_id,speaker,text,created) VALUES (?,?,?,?)",
                        (session_id, "user", self.redact(prompt), stamp))
         return session_id
@@ -319,15 +321,22 @@ class Store:
             events.append({**row, "tool": payload.get("tool"), "model": payload.get("model"), "excerpt": excerpt[:650]})
         return {"events": events, "before": events[-1]["id"] if after is None and len(scoped) > limit else None}
 
-    def release(self, session_id, commit, build, preview, github_commit=None):
+    def release(self, session_id, commit, build, preview, github_commit=None, *, verification=None):
         stamp = now()
-        event = encode(self.redact({"commit": commit, "build": build, "preview": preview, "github_commit": github_commit}))
+        payload = {"commit": commit, "build": build, "preview": preview, "github_commit": github_commit}
+        if verification is not None:
+            payload["verification"] = verification
+        event = encode(self.redact(payload))
         with self.db() as db:
             db.execute("UPDATE sessions SET state='completed',bundle=?,preview=?,github_commit=?,updated=? WHERE id=?",
                        (build, preview, github_commit, stamp, session_id))
             db.execute("INSERT INTO events (session_id,time,kind,payload) VALUES (?,?,'released',?)",
                        (session_id, stamp, event))
             message = "All six stages passed. The build is available in Release."
+            if verification is not None:
+                message = "The build passed local verification and is available in Release."
+                if verification["target_checks"]:
+                    message += " External checks remain not run."
             if github_commit:
                 message += " The GitHub work is committed locally and ready to publish on its session branch."
             db.execute("INSERT INTO messages (session_id,speaker,text,created) VALUES (?,'lead',?,?)",
