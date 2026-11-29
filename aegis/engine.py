@@ -477,7 +477,11 @@ class Lead:
     def retry(self, session_id):
         with self.maintenance_lock, self.lock:
             session = self.get(session_id)
-            require(session["state"] in ("failed", "cancelled", "budget_paused"), "Only failed, cancelled, or budget-paused sessions can be retried")
+            if session["state"] == "blocked":
+                require(session["verify_build"], "This session has blocked verification. Start a build-verification session to verify a local build.")
+            else:
+                require(session["state"] in ("failed", "cancelled", "budget_paused"),
+                        "Only failed, cancelled, budget-paused, or blocked build-verification sessions can be retried")
             if session["state"] == "budget_paused":
                 saved = session["provider"]
                 current = self.store.setting("provider")

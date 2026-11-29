@@ -257,8 +257,11 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(gate["details"]["checks"], [{"criterion": "AC1", "status": "blocked"}])
         self.assertFalse(any(agent["role"] == "development" for agent in result["agents"]))
         self.assertEqual(docker.executions, [])
+        with self.assertRaisesRegex(ValueError, "Start a build-verification session"):
+            lead.retry(sid)
+        self.assertEqual(lead.get(sid)["state"], "blocked")
 
-    def test_build_scope_runs_qa_and_reports_target_checks_without_approving_them(self):
+    def test_build_scope_retries_blocked_qa_and_keeps_target_checks_pending(self):
         docker = test_workspace.DockerFixture()
         lead = self.lead(docker)
         project = lead.create_project("Build verification fixture")
@@ -272,16 +275,27 @@ class AutonomyTest(unittest.TestCase):
                                 "paths": [], "deliverable": "One observed hosted result."}]
         pending = [{**target, "status": "not_run"}]
         ask = lead.ask_model
+        ready = False
 
         def model(session, role, data, agent, until, sample, **options):
             if role == "review" and data["stage"] in ("development", "qa", "deploy"):
                 self.assertEqual(data["verification_scope"], "build")
                 self.assertEqual(data["criteria"], required)
                 self.assertEqual(data["target_checks"], pending)
+            if role == "review" and data["stage"] == "qa" and not ready:
+                return {"passed": False, "blocked_criteria": ["AC1"], "checks": ["Local prerequisite missing"],
+                        "feedback": "Keyboard interaction evidence is unavailable."}
             return ask(session, role, data, agent, until, sample, **options)
 
         with patch.dict(demo.EXAMPLES, {"lead": plan}), patch.object(lead, "ask_model", side_effect=model):
             sid = lead.launch(project["id"], "", sample=True, verify_build=True)
+            blocked = test_workspace.WorkspaceTest.completed(lead, sid)
+            self.assertEqual((blocked["state"], blocked["stage"]), ("blocked", "qa"))
+            self.assertEqual(blocked["plan"]["target_checks"], pending)
+            self.assertEqual(docker.executions, ["deploy", "qa"])
+
+            ready = True
+            lead.retry(sid)
             result = test_workspace.WorkspaceTest.completed(lead, sid)
 
         self.assertEqual(result["state"], "completed", result["error"])
@@ -289,7 +303,10 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(result["plan"]["target_checks"], pending)
         self.assertFalse(any(agent["role"] == "specialist" for agent in result["agents"]))
         self.assertIn("External checks remain not run.", result["messages"][-1]["text"])
-        self.assertEqual(docker.executions, ["deploy", "qa", "deploy"])
+        self.assertEqual(result["id"], blocked["id"])
+        self.assertEqual({gate["stage"]: gate["commit_sha"] for gate in blocked["gates"] if gate["state"] == "passed"},
+                         {gate["stage"]: gate["commit_sha"] for gate in result["gates"] if gate["stage"] not in ("qa", "deploy")})
+        self.assertEqual(docker.executions, ["deploy", "qa", "qa", "deploy"])
         with ZipFile(result["bundle"]) as archive:
             self.assertEqual(json.loads(archive.read(".omni-build.json"))["verification"],
                              {"scope": "build", "target_checks": pending})

@@ -350,12 +350,15 @@ function sessionPage(session) {
     await refresh(true);
   }, event);
   const active = ["queued", "running"].includes(session.state);
+  const blockedBuild = session.state === "blocked" && session.verify_build;
+  const blockedAssessment = session.state === "blocked" && !session.verify_build;
   return [heading(limit(session.plan?.summary || session.prompt, 95), "Session " + session.id.slice(0, 8),
     actions(badge(session.state), active ? button("Cancel", control("cancel"), "quiet danger")
       : session.state === "budget_paused" ? button("Resume session", control("retry"), "quiet")
+      : blockedBuild ? button("Retry build", control("retry"), "quiet")
       : ["failed", "cancelled"].includes(session.state) && button("Retry", control("retry"), "quiet"),
-      !active && button(session.state === "blocked" ? "Verify a new build" : "New session",
-        () => startSession(session.project_id, false, session.state === "blocked"), "quiet")), "session-heading"),
+      !active && button(blockedAssessment ? "Verify a new build" : "New session",
+        () => startSession(session.project_id, false, blockedAssessment), "quiet")), "session-heading"),
     ["budget_paused", "blocked"].includes(session.state) && node("p", { class: "notice", role: "status" }, session.error),
     node("section", { class: "inspection", "aria-label": "Session views" }, tabs,
       node("div", { id: "session-panel", class: "tab-content" + (state.tab === "map" ? " map-panel" : ""),
