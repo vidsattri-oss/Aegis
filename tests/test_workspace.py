@@ -331,6 +331,37 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIsNone(lead.get(sid)["preview"])
         self.assertTrue(lead.change_preview(sid, True))
 
+    def test_release_recovery_keeps_original_merge_after_main_advances(self):
+        lead = self.lead(DockerFixture())
+        first_project = lead.create_project("Interrupted release")
+        second_project = lead.create_project("Later release")
+        interrupted = threading.Event()
+
+        def stop_before_recording_release(*args, **kwargs):
+            interrupted.set()
+            raise SystemExit("Fixture stops the worker before recording the release")
+
+        with patch.object(lead.store, "release", side_effect=stop_before_recording_release):
+            first = lead.launch(first_project["id"], "", sample=True)
+            self.assertTrue(interrupted.wait(90), "First session did not reach release recording")
+        self.assertEqual(lead.get(first)["state"], "running")
+        original_merge = lead.repo.git(lead.repo.root, "rev-parse", "main").stdout.strip()
+        original_attempts = lead.store.summary(first)["agents"]
+
+        second = lead.launch(second_project["id"], "", sample=True)
+        self.assertEqual(self.completed(lead, second)["state"], "completed")
+        later_merge = lead.repo.git(lead.repo.root, "rev-parse", "main").stdout.strip()
+        self.assertNotEqual(later_merge, original_merge)
+        lead.close()
+
+        resumed = self.lead(DockerFixture())
+        result = self.completed(resumed, first)
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(result["agents"], original_attempts)
+        releases = resumed.store.rows("SELECT payload FROM events WHERE session_id=? AND kind='released'", (first,))
+        self.assertEqual([release["payload"]["commit"] for release in releases], [original_merge])
+        self.assertEqual(resumed.repo.git(resumed.repo.root, "rev-parse", "main").stdout.strip(), later_merge)
+
     def test_github_sessions_commit_to_source_history_and_learn_from_verified_work(self):
         root = Path(self.temporary.name)
         upstream = root / "upstream"

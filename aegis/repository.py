@@ -324,9 +324,15 @@ class Repository:
 
     def merge(self, tree, session):
         with self.lock:
-            branch = session["branch"]
-            result = self.git(self.root, "merge", "--no-ff", "-m", f"Merge approved session {session['id']}",
-                              branch, check=False)
+            subject = f"Merge approved session {session['id']}"
+            # Recover the original merge if Git finished before SQLite recorded the release.
+            history = self.git(self.root, "log", "--first-parent", "--merges", "--reverse", "--fixed-strings",
+                               f"--grep={subject}", "--format=%H%x09%s", "HEAD").stdout
+            for entry in history.splitlines():
+                commit, _, merged_subject = entry.partition("\t")
+                if merged_subject == subject:
+                    return commit
+            result = self.git(self.root, "merge", "--no-ff", "-m", subject, session["branch"], check=False)
             if result.returncode:
                 self.git(self.root, "merge", "--abort", check=False)
                 raise RuntimeError(f"Git merge failed: {result.stderr.strip() or result.stdout.strip()}")
