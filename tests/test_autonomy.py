@@ -403,11 +403,13 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(len(lead.store.rows("SELECT id FROM events WHERE kind='review_scope_conflict'")), 1)
 
     def test_qa_approval_requires_complete_citations_from_the_current_run(self):
-        report = {"AC1": "Created task retained after reload.", "AC2": "Itinerary schedule expanded."}
+        report = {"AC1": "Created task retained after reload.",
+                  "AC2": ["Itinerary schedule expanded.", "Itinerary timestamps displayed in local time."]}
+        lines = [report["AC1"], *report["AC2"]]
 
         class Docker(test_workspace.DockerFixture):
             def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
-                for line in report.values():
+                for line in lines:
                     log(line)
                 return super().execute(name, workspace, role, source, checks, timeout, log, resources=resources)
 
@@ -419,12 +421,13 @@ class AutonomyTest(unittest.TestCase):
         plan = copy.deepcopy(demo.EXAMPLES["lead"])
         for item in plan["criteria"][:2]:
             item["verification"] = "observed"
-        attempts = iter(({"AC1": report["AC1"]}, {**report, "AC2": "Invented runtime result."}, report))
+        attempts = iter(({"AC1": report["AC1"]},
+                         {**report, "AC2": [report["AC2"][0], "Invented runtime result."]}, report))
 
         def model(session, role, data, agent, until, sample, **options):
             if role == "qa":
                 return demo.EXAMPLES["qa"]
-            for line in report.values():
+            for line in lines:
                 self.assertIn(line, data["evidence"]["runtime_output"]["text"])
             return {"passed": True, "checks": ["Checked the runner output"], "feedback": "Verified.",
                     "observations": next(attempts)}
