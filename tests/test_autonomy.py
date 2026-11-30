@@ -311,6 +311,38 @@ class AutonomyTest(unittest.TestCase):
             self.assertEqual(json.loads(archive.read(".omni-build.json"))["verification"],
                              {"scope": "build", "target_checks": pending})
 
+    def test_build_review_reassesses_a_block_based_on_pending_testing(self):
+        docker = test_workspace.DockerFixture()
+        lead = self.lead(docker)
+        project = lead.create_project("Pending testing fixture")
+        ask = lead.ask_model
+        reviews = []
+
+        def model(session, role, data, agent, until, sample, **options):
+            if role == "review" and data["stage"] == "development":
+                self.assertEqual(data["evidence"]["exitCode"], 0)
+                self.assertEqual(data["testing_status"], "pending")
+                self.assertIn("Testing will run the local acceptance checks", agent["persona"])
+                reviews.append(data.get("review_correction"))
+                if len(reviews) == 1:
+                    return {"passed": False, "blocked_criteria": ["AC1"], "checks": ["No browser results"],
+                            "feedback": "Browser acceptance results were not observed."}
+                self.assertIn("The sandbox build finished successfully", reviews[-1])
+            if role == "review" and data["stage"] == "qa":
+                self.assertNotIn("testing_status", data)
+                self.assertEqual(data["evidence"]["exitCode"], 0)
+            return ask(session, role, data, agent, until, sample, **options)
+
+        with patch.object(lead, "ask_model", side_effect=model):
+            sid = lead.launch(project["id"], "", sample=True, verify_build=True)
+            result = test_workspace.WorkspaceTest.completed(lead, sid)
+
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(docker.executions, ["deploy", "qa", "deploy"])
+        self.assertEqual([agent["number"] for agent in result["agents"]
+                          if agent["stage"] == "development" and agent["role"] == "development"], [1])
+
     def test_development_reviewer_blocks_a_legacy_plan_with_an_unavailable_prerequisite(self):
         docker = test_workspace.DockerFixture()
         lead = self.lead(docker)

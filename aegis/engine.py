@@ -1087,8 +1087,13 @@ class Lead:
         criterion_ids = {item["id"] for item in criteria}
         observed = {item["id"] for item in criteria if item.get("verification") == "observed"}
 
+        testing_pending = (stage == "development" and data.get("verification_scope") == "build"
+                           and data["evidence"].get("exitCode") == 0)
+
         def evaluate(focus=None, worker_index=0):
             inputs = {**data, "review_scope": REVIEW_SCOPE[stage]}
+            if testing_pending:
+                inputs["testing_status"] = "pending"
             if stage in PLANNING_STAGES:
                 inputs["evidence"] = planning_review_evidence(data["evidence"])
             if focus:
@@ -1103,14 +1108,23 @@ class Lead:
                                           {"stage": stage, "evidence": data["evidence"]}, until)
                 inputs["verified_evidence"] = planning_review_evidence(verified) if stage in PLANNING_STAGES else verified
                 draft = self.ask(session, "review", inputs, agent, until, sample)
-                if stage in PLANNING_STAGES and draft.get("passed") is False and draft.get("rejection_basis") == "future_stage":
-                    correction = ("Apply the current stage's review scope and reassess the same submission. "
-                                  "Execution evidence belongs to the later build and testing gates. "
-                                  "Preserve any specific issue in the material supplied for this stage.")
+                future_stage = draft.get("rejection_basis") == "future_stage"
+                if draft.get("passed") is False and (
+                        (stage in PLANNING_STAGES and future_stage)
+                        or (testing_pending and (future_stage or "blocked_criteria" in draft))):
+                    if testing_pending:
+                        correction = ("The sandbox build finished successfully. Testing is the next gate and its results are pending. "
+                                      "Reassess the current stage using the submitted source and build receipt. "
+                                      "Preserve any concrete source defects and identify any actual missing prerequisite that "
+                                      "prevents the next gate from running.")
+                    else:
+                        correction = ("Apply the current stage's review scope and reassess the same submission. "
+                                      "Execution evidence belongs to the later build and testing gates. "
+                                      "Preserve any specific issue in the material supplied for this stage.")
                     self.store.event(sid, "review_scope_conflict", {"stage": stage, "message": correction}, agent["id"])
                     draft = self.ask(session, "review", {**inputs, "review_correction": correction}, agent, until, sample)
                     require(draft.get("passed") is not False or draft.get("rejection_basis") != "future_stage",
-                            "Independent review did not evaluate the current planning deliverable")
+                            "Independent review did not evaluate the current stage's deliverable")
                 if stage == "deploy" and draft.get("passed") is True:
                     if sample:
                         draft = {**draft, "security": {"checks": ["The offline fixture exercises the release evidence and preview boundary."],
@@ -1226,6 +1240,11 @@ class Lead:
                         "For explicitly deferred checks outside the approved acceptance criteria, mark them as not run. "
                         "Required checks in this run still need observed execution evidence. "
                         "A request to defer a required check leaves the criterion unverified.")
+        if role == "review" and data.get("testing_status") == "pending":
+            persona += ("\nThe sandbox build completed successfully. Review the actual source and build receipt. "
+                        "Testing will run the local acceptance checks after Development approval. "
+                        "Judge feasibility from the runner capabilities and the source. "
+                        'For an objection based only on the pending tests, return passed:false with rejection_basis:"future_stage".')
         if role == "review" and stage in ("development", "qa"):
             persona += ("\nConfirm that the candidate can exercise every required criterion with the available runner. "
                         "When an essential environment, permission, or runtime capability is unavailable, return passed:false, "

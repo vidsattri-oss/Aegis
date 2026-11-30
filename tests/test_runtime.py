@@ -44,9 +44,14 @@ class RuntimeTest(unittest.TestCase):
         })
         runtime.qa(config)
         self.assertIn("All execution checks passed", self.output.getvalue())
-        (self.work / "test_app.py").unlink()
-        with self.assertRaises(subprocess.CalledProcessError):
+        suite = self.work / "tests"
+        suite.mkdir()
+        (self.work / "test_app.py").rename(suite / "test_app.py")
+        runtime.qa(config)
+        (suite / "test_app.py").unlink()
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
             runtime.qa(config)
+        self.assertEqual(raised.exception.returncode, 2)
 
     def test_node_artifact_builds_and_runs_its_own_tests(self):
         config = self.source_files({"runtime": "node", "mode": "artifact", "entry": "app.cjs"}, {
@@ -79,6 +84,10 @@ class RuntimeTest(unittest.TestCase):
         context.new_page.return_value = page
         browser.new_context.return_value = context
         playwright.chromium.launch.return_value = browser
+        browser.version = "134.0"
+        page.goto.return_value = SimpleNamespace(ok=True, status=200, url=f"http://127.0.0.1:{port}/")
+        page.title.return_value = "Fieldwork"
+        locator.text_content.return_value = "Make a plan"
         session = MagicMock()
         session.__enter__.return_value = playwright
         api = SimpleNamespace(expect=expect, sync_playwright=lambda: session)
@@ -96,6 +105,11 @@ class RuntimeTest(unittest.TestCase):
         locator.fill.assert_called_once_with("Pack")
         locator.click.assert_called_once()
         browser.close.assert_called_once()
+        output = self.output.getvalue()
+        self.assertIn('Chromium version: 134.0', output)
+        self.assertIn('Browser step passed: {"action": "goto", "path": "/", "http_status": 200}', output)
+        self.assertIn('"text": "Make a plan"', output)
+        self.assertIn('Browser diagnostics: {"uncaught_errors": 0, "console_errors": 0, "messages": []}', output)
 
     def test_relay_preserves_allowed_headers_and_bounds_response(self):
         request = {"method": "POST", "path": "/tasks", "headers": {"Content-Type": "text/plain"},

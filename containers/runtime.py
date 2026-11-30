@@ -114,36 +114,58 @@ def browser_journeys(journeys):
                       if urlsplit(route.request.url).netloc == f"127.0.0.1:{PORT}" else route.abort())
         page = context.new_page()
         page.set_default_timeout(4500)
+        page_errors = []
+        console_errors = []
+        page.on("pageerror", lambda error: page_errors.append(str(error)[:240]))
+        page.on("console", lambda message: console_errors.append(message.text[:240]) if message.type == "error" else None)
+        print(f"Chromium version: {browser.version}", flush=True)
         for journey in journeys:
             print("Browser journey: " + journey["name"], flush=True)
             for step in journey["steps"]:
                 action = step["action"]
+                observation = {"action": action}
                 if action == "goto":
                     response = page.goto(ORIGIN + step["path"], wait_until="domcontentloaded", timeout=9000)
                     if not response or not response.ok:
                         raise RuntimeError("Browser navigation failed")
+                    observation.update(path=urlsplit(response.url).path, http_status=response.status)
                 elif action == "title":
                     expect(page).to_have_title(step["value"])
+                    observation["title"] = page.title()[:240]
                 else:
                     locator = page.locator(step["selector"])
+                    observation["selector"] = step["selector"]
                     if action == "visible":
                         expect(locator).to_be_visible()
                     elif action == "text":
                         expect(locator).to_contain_text(step["value"])
+                        observation["text"] = (locator.text_content() or "")[:240]
                     elif action == "click":
                         locator.click()
                     elif action == "fill":
                         locator.fill(step["value"])
+                print("Browser step passed: " + json.dumps(observation), flush=True)
+        diagnostics = {"uncaught_errors": len(page_errors), "console_errors": len(console_errors),
+                       "messages": (page_errors + console_errors)[:5]}
+        print("Browser diagnostics: " + json.dumps(diagnostics), flush=True)
         browser.close()
 
 
 def qa(config):
     build(config, check_web=False)
     if config["runtime"] == "python":
-        run([app_python(), "-c", "import sys, unittest; "
-             "suite = unittest.defaultTestLoader.discover('.'); "
-             "sys.exit(2) if not suite.countTestCases() else None; "
-             "sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())"])
+        run([app_python(), "-c", """
+import sys
+import unittest
+from pathlib import Path
+
+suite = unittest.TestLoader().discover('.')
+if not suite.countTestCases() and Path('tests').is_dir():
+    suite = unittest.TestLoader().discover('tests')
+if not suite.countTestCases():
+    sys.exit(2)
+sys.exit(not unittest.TextTestRunner(verbosity=2).run(suite).wasSuccessful())
+"""])
     if config["runtime"] == "node":
         run(["node", "--test"])
     if config["mode"] == "web":
