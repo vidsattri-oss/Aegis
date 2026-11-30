@@ -17,9 +17,12 @@ from aegis.sandbox import Docker
 class RepairSmokeLead(Lead):
     def ask_model(self, session, role, data, agent, until, sample, *, instruction=None):
         draft = super().ask_model(session, role, data, agent, until, sample, instruction=instruction)
-        if role == "development" and "repair" not in data and "index.html" in draft["files"]:
-            path = "index.html"
-            draft["files"][path] = draft["files"][path].replace(demo.TITLE, "Wrong title for QA", 1)
+        if role == "development" and "index.html" in draft["files"]:
+            repair = data.get("repair")
+            if not repair:
+                draft["files"]["index.html"] = draft["files"]["index.html"].replace(demo.TITLE, "Wrong title for QA", 1)
+            elif repair["round"] == 1:
+                draft["files"]["index.html"] = draft["files"]["index.html"].replace('id="itinerary-title"', 'id="wrong-title"')
         return draft
 
 
@@ -62,17 +65,19 @@ def main():
             summary = lead.store.summary(sid)
             assert len(summary["gates"]) == 7
             developers = [agent for agent in summary["agents"] if agent["role"] == "development"]
-            assert len(developers) == 4
+            assert len(developers) == 5
             workers = [item for item in developers if item["profile"].get("persona_name")]
             assert len(workers) == 2 and all(item["profile"]["network"] == "none" for item in workers)
             assert lead.store.row("SELECT id FROM events WHERE session_id=? AND kind='implementation_integrated'", (sid,))
-            assert lead.store.row("SELECT id FROM events WHERE session_id=? AND kind='repair_requested'", (sid,))
+            repairs = lead.store.rows("SELECT payload FROM events WHERE session_id=? AND kind='repair_requested' ORDER BY id", (sid,))
+            assert [item["payload"]["round"] for item in repairs] == [1, 2]
             specialists = [agent for agent in summary["agents"] if agent["role"] == "specialist"]
             assert len(specialists) == 2 and all(agent["status"] == "Success" for agent in specialists)
             assert all(agent["stage"] == "architecture" and agent["profile"]["network"] == "none" for agent in specialists)
             architecture = next(gate for gate in summary["gates"] if gate["stage"] == "architecture")
             assert [item["criterion"] for item in architecture["details"]["specialists"]] == ["AC1", "AC2"]
             testing = next(gate for gate in summary["gates"] if gate["stage"] == "qa")
+            assert testing["details"]["repair_round"] == 2
             assert testing["details"]["evidence"]["runtime_scope"]["runner_executed_browser_journeys"]
             assert summary["plan"]["target_checks"] == [{**target_check, "status": "not_run"}]
             release = summary["gates"][-1]["details"]

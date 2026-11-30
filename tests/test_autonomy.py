@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import test_workspace
 from aegis import demo
-from aegis.engine import Lead
+from aegis.engine import ATTEMPTS, MAX_REPAIR_ROUNDS, Lead
 from aegis.integrations import provider_settings
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
@@ -185,7 +185,7 @@ class AutonomyTest(unittest.TestCase):
         rounds = lead.store.rows("SELECT payload FROM events WHERE kind='research_round' ORDER BY id")
         self.assertEqual([row["payload"]["remaining_criteria"] for row in rounds], [["AC1", "AC2"], ["AC2"], []])
 
-    def test_failed_qa_checkpoint_resumes_development_and_preserves_the_test_plan(self):
+    def test_second_qa_repair_resumes_from_its_checkpoint_with_the_same_test_plan(self):
         class Docker(test_workspace.DockerFixture):
             def __init__(self):
                 super().__init__()
@@ -194,8 +194,11 @@ class AutonomyTest(unittest.TestCase):
             def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
                 if role == "qa":
                     self.qa_inputs.append((checks / "journeys.json").read_bytes())
-                    if "<!-- Repair verified -->" not in (source / "index.html").read_text(encoding="utf-8"):
+                    page = (source / "index.html").read_text(encoding="utf-8")
+                    if "<!-- Focus fixed -->" not in page:
                         raise ExecutionFailed("Keyboard focus did not return after closing the panel")
+                    if "<!-- State fixed -->" not in page:
+                        raise ExecutionFailed("The task status did not persist after reload")
                 return super().execute(name, workspace, role, source, checks, timeout, log, resources=resources)
 
         docker = Docker()
@@ -205,16 +208,25 @@ class AutonomyTest(unittest.TestCase):
 
         def model(session, role, data, agent, until, sample, **options):
             if role == "development" and "repair" in data:
-                self.assertIn("Keyboard focus", data["repair"]["failure"])
-                draft = copy.deepcopy(data["repair"]["candidate"])
-                draft["files"]["index.html"] += "\n<!-- Repair verified -->\n"
+                repair = data["repair"]
+                draft = copy.deepcopy(repair["candidate"])
+                if repair["round"] == 1:
+                    self.assertIn("Keyboard focus", repair["failure"])
+                    self.assertEqual(repair["prior_failures"], [])
+                    draft["files"]["index.html"] += "\n<!-- Focus fixed -->\n"
+                else:
+                    self.assertEqual(repair["round"], 2)
+                    self.assertIn("The task status did not persist", repair["failure"])
+                    self.assertIn("Keyboard focus", repair["prior_failures"][0])
+                    self.assertIn("<!-- Focus fixed -->", draft["files"]["index.html"])
+                    draft["files"]["index.html"] += "\n<!-- State fixed -->\n"
                 return draft
             return ask(session, role, data, agent, until, sample, **options)
 
         run_stage = lead.run_stage
 
         def interrupt(session, tree, stage, *args):
-            if stage == "development" and session.get("repair"):
+            if stage == "development" and len(session.get("repair", {}).get("history", [])) == 2:
                 raise RuntimeError("Interrupted after repair checkpoint")
             return run_stage(session, tree, stage, *args)
 
@@ -227,11 +239,95 @@ class AutonomyTest(unittest.TestCase):
             lead.retry(sid)
             result = test_workspace.WorkspaceTest.completed(lead, sid)
         self.assertEqual(result["state"], "completed", result["error"])
-        self.assertEqual(len(docker.qa_inputs), 2)
-        self.assertEqual(docker.qa_inputs[0], docker.qa_inputs[1])
-        self.assertEqual(len([agent for agent in result["agents"] if agent["role"] == "development"]), 2)
-        self.assertIn("<!-- Repair verified -->", (lead.repo.root / f"projects/{project['id']}/app/index.html").read_text())
-        self.assertEqual(len(lead.store.rows("SELECT id FROM events WHERE kind='repair_requested'")), 1)
+        self.assertEqual(docker.qa_inputs, [docker.qa_inputs[0]] * 3)
+        self.assertEqual(len([agent for agent in result["agents"] if agent["role"] == "development"]), 3)
+        self.assertIn("<!-- State fixed -->", (lead.repo.root / f"projects/{project['id']}/app/index.html").read_text())
+        self.assertEqual([gate["details"]["repair_round"] for gate in result["gates"]
+                          if gate["stage"] in ("development", "qa")], [2, 2])
+        events = lead.store.rows("SELECT payload FROM events WHERE kind='repair_requested' ORDER BY id")
+        self.assertEqual([event["payload"]["round"] for event in events], [1, 2])
+
+    def test_qa_review_requests_revision_only_with_an_observed_source_defect(self):
+        class Docker(test_workspace.DockerFixture):
+            def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
+                if role == "qa" and "<!-- Corrected -->" not in (source / "index.html").read_text():
+                    log("Task count after reload was 0 of 2")
+                return super().execute(name, workspace, role, source, checks, timeout, log, resources=resources)
+
+        docker = Docker()
+        lead = self.lead(docker)
+        project = lead.create_project("Evidence-driven revision fixture")
+        ask = lead.ask
+        reviews = []
+
+        def model(session, role, data, agent, until, sample, **options):
+            if role == "development" and (repair := data.get("repair")):
+                self.assertIn("AC1: Persist the task count", repair["failure"])
+                self.assertIn("Task count after reload was 0 of 2", repair["failure"])
+                draft = copy.deepcopy(repair["candidate"])
+                draft["files"]["index.html"] += "\n<!-- Corrected -->\n"
+                return draft
+            if role == "review" and data["stage"] == "qa":
+                output = data["evidence"]["runtime_output"]["text"]
+                reviews.append(output)
+                if "Task count" in output:
+                    excerpt = "Task count after reload was 0 of 3" if len(reviews) == 1 else "Task count after reload was 0 of 2"
+                    return {"passed": False, "checks": ["Reviewed observed task count"], "feedback": "Persist the task count.",
+                            "source_defect": {"criterion": "AC1", "excerpt": excerpt}}
+            return ask(session, role, data, agent, until, sample, **options)
+
+        with patch.object(lead, "ask", side_effect=model):
+            sid = lead.launch(project["id"], "", sample=True)
+            result = test_workspace.WorkspaceTest.completed(lead, sid)
+        self.assertEqual(result["state"], "completed", result["error"])
+        self.assertEqual(docker.executions, ["deploy", "qa", "qa", "deploy", "qa", "deploy"])
+        events = lead.store.rows("SELECT payload FROM events WHERE kind='repair_requested'")
+        self.assertEqual(len(events), 1)
+        self.assertNotIn("0 of 3", events[0]["payload"]["message"])
+
+    def test_repair_stops_on_repeated_snapshots_or_persistent_qa_failure(self):
+        class Docker(test_workspace.DockerFixture):
+            def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
+                if role == "qa":
+                    self.executions.append(role)
+                    raise ExecutionFailed("The approved journey keeps failing")
+                return super().execute(name, workspace, role, source, checks, timeout, log, resources=resources)
+
+        for repeated in (True, False):
+            with self.subTest(repeated=repeated):
+                docker = Docker()
+                lead = self.lead(docker)
+                project = lead.create_project("Repair limits fixture")
+                ask = lead.ask
+                rounds = []
+
+                def model(session, role, data, agent, until, sample, **options):
+                    if role == "development" and (repair := data.get("repair")):
+                        rounds.append(repair["round"])
+                        draft = copy.deepcopy(repair["candidate"])
+                        if not repeated:
+                            draft["files"]["index.html"] += f"\n<!-- Revision {repair['round']} -->\n"
+                        return draft
+                    return ask(session, role, data, agent, until, sample, **options)
+
+                with patch.object(lead, "ask", side_effect=model):
+                    sid = lead.launch(project["id"], "", sample=True)
+                    result = test_workspace.WorkspaceTest.completed(lead, sid)
+                    self.assertEqual(result["state"], "failed")
+                    self.assertIsNone(result["bundle"])
+                    if repeated:
+                        self.assertEqual(rounds, [1] * ATTEMPTS)
+                        self.assertIn("source snapshot that already failed", result["error"])
+                        self.assertEqual(docker.executions, ["deploy", "qa"])
+                    else:
+                        self.assertEqual(rounds, list(range(1, MAX_REPAIR_ROUNDS + 1)))
+                        self.assertIn(f"after {MAX_REPAIR_ROUNDS} automatic repair rounds", result["error"])
+                        self.assertEqual(docker.executions, ["deploy", "qa"] * (MAX_REPAIR_ROUNDS + 1))
+                        lead.retry(sid)
+                        retried = test_workspace.WorkspaceTest.completed(lead, sid)
+                        self.assertEqual((retried["state"], retried["error"]), ("failed", result["error"]))
+                        self.assertEqual(docker.executions[-2:], ["qa", "qa"])
+                        self.assertEqual(rounds, list(range(1, MAX_REPAIR_ROUNDS + 1)))
 
     def test_qa_review_uses_the_same_scope_and_operator_notes_as_the_qa_agent(self):
         docker = test_workspace.DockerFixture()

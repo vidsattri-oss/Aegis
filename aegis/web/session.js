@@ -27,7 +27,8 @@ const eventNames = {
   github_base: "GitHub base", github_published: "GitHub branch published",
   provider_backoff: "Waiting for provider", model_timeout: "Model request timed out", model_usage: "Model usage",
   credential_scan: "Credential scan passed", review_evidence_conflict: "Review evidence conflict",
-  qa_execution_report: "QA execution evidence",
+  qa_execution_report: "QA execution evidence", repair_requested: "Source revision requested",
+  repair_exhausted: "Source revision limit reached",
   sandbox_sizing_defaults: "Sandbox defaults",
   model_selected: "Lead model assignment",
 };

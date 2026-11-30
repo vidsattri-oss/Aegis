@@ -2,13 +2,28 @@
 
 <img src="aegis/web/aegis-mark.png" alt="Aegis shield" width="88" height="88">
 
-Aegis is a local-first workspace for managing autonomous software development. Its name comes from the mythological shield and reflects the role of sandboxing, independent review, and operator oversight.
+Aegis is a local workspace for developers who want AI agents to turn a software request into a build they can run and review. Start from a brief, a local folder, or a GitHub repository. Use the browser dashboard or the CLI to follow the work and inspect what passed testing.
+
+## What Aegis targets
+
+Aegis runs on a developer’s machine with Docker and supports one workspace owner. It builds static websites, Python and Node.js web apps, and runnable Python and Node.js tools. For example, ask it to add keyboard shortcuts to an existing task board or build a tool that summarizes a local data file.
+
+Builds and tests run inside local sandboxes. Web apps can open in a local preview, and you can download the approved source as a ZIP. For GitHub-backed projects, you can publish the result as a branch for review. Checks that need a separate service or production environment are marked as not run when you choose **Built deliverable**. [Runtime and data](#runtime-and-data)
+
+## How it works
+
+1. **Define what should work.** The Lead turns your request into acceptance criteria, such as “create a task with the keyboard and find it again after reload.”
+2. **Build and check it.** Agents plan and write the software. Aegis runs builds and tests in Docker, and independent reviewers compare the results with the agreed criteria.
+3. **Repair from evidence.** When Testing finds a source defect, Development gets the failed build and the diagnostics. Aegis can try up to three repairs, rerunning the same test plan against each revision. Git checkpoints let an interrupted session resume.
+4. **Inspect the outcome.** Open **Workflow** to see attempts, logs, and approvals. Use **Lead Chat** to ask about progress or add a session note. **Release** holds the approved build and verification results. [Development lifecycle](#development-lifecycle)
+
+Aegis records lessons from approved work so later sessions in the same project can reuse them. You can set a model budget before starting a session. [Specialists and agent playbooks](#specialists-and-agent-playbooks) · [Project model budget](#set-a-project-model-budget)
+
+## Workspace, projects, and sessions
 
 - **Workspace** is the default environment for your OS user. It holds model settings, Skills, tools, and projects.
 - **Project** groups a codebase, an optional GitHub repository, a model budget, and session history.
 - **Session** tracks one request through Planning, Research, Architecture, Design, Development, Testing, and Release.
-
-Open **Workflow** to inspect agents, handoffs, and approvals, and use **Lead Chat** to ask about an active session. **Session Summary** records the brief and decisions. **Release** holds the approved source archive, security review, and sandbox preview.
 
 ## Demo
 
@@ -281,13 +296,17 @@ Restore verifies and opens into a new directory with a new workspace identity. R
 6. **Testing.** QA associates each acceptance criterion with a check, runs applicable language tests, and runs Playwright Chromium journeys for web deliverables. Independent review decides the gate.
 7. **Release.** The Lead rebuilds the tested source and reviews the verification handoff. The Lead packages the source into a ZIP, checks the isolated web preview if applicable, and atomically merges the session branch into `main`.
 
-The Lead records every attempt with its persona, input, resource allocation, tool events, log output, and exceptions. Gate failures produce audit commits, include the failure context in a replacement attempt, and stop the session after three failures. A failed or cancelled session can resume at its first unapproved stage. On restart, the Lead recovers approvals from Git, marks interrupted attempts, and removes leftover workspace containers when Docker is available. One session at a time changes a project branch. Sessions for different projects can progress concurrently.
+The Lead records every attempt with its persona, input, resource allocation, tool events, log output, and exceptions. A stage can make up to three attempts, and each failed attempt records an audit commit with the failure context. A failed or cancelled session can resume at its first unapproved stage. On restart, the Lead recovers approvals from Git, marks interrupted attempts, and removes leftover workspace containers when Docker is available. One session at a time changes a project branch. Sessions for different projects can progress concurrently.
 
 Workspace shows local Projects, model and compute estimates, agent counts, and build health. Each session has a floating Lead Chat panel and three views. Workflow shows the reporting hierarchy, workflow, and telemetry. Session Summary records the plan and decisions. Release holds the approved build and preview. Select a role, stage, or attempt count to filter telemetry, then open an individual attempt to inspect its persona, input, resource profile, and trace. Changes to requirements start a follow-up session with its own approvals.
 
 For apps with demo sign-in, the build README and Release instructions list the demo usernames and the public password `aegis-local-demo`. The build, test, and preview containers supply it as `AEGIS_DEMO_PASSWORD`. Set that variable when running the downloaded build locally with demo accounts. Applications enable those accounts only while the variable is set.
 
 Open **Lead Chat** on a running Session to ask the lead agent about progress. A question gets priority for the next available model slot within the Project budget. If a slot stays busy, the Lead returns the current status from Telemetry. To send implementation guidance, select **Session note** in the same panel. Agents see up to three recent notes at the next handoff or retry. Approved criteria and access controls still apply.
+
+### Automatic repair after Testing
+
+When sandbox checks fail or independent QA cites runner output showing a source defect, the Lead sends Development the latest candidate, the failure, and any earlier repair diagnostics. A session can run up to three automatic repair rounds. Each round is checkpointed in Git so an interrupted session can resume with its repair history. Aegis rejects source snapshots that already failed Testing, builds and independently reviews each revision, and reruns the same QA plan. Release requires fresh passing evidence. Transport errors and timeouts follow the normal stage retry path, and missing prerequisites remain blocked.
 
 ## Specialists and agent playbooks
 
@@ -304,8 +323,6 @@ Each role receives its own Project playbook. An agent can propose a technique fo
 Acceptance criteria that require runtime evidence identify the verification scope. For a criterion marked `observed`, the QA reviewer cites the current sandbox output for that criterion. A criterion marked `target` requires the real system outside the submitted runnable build and blocks the session before Development in the local runner. Reviewers can also block Development or Testing by naming an approved criterion and its unavailable prerequisite.
 
 To validate the software Aegis builds, select **Built deliverable** in the new-session form or pass `--verify-build` to `aegis run`. The QA runner exercises the submitted build using its supported language tests or browser journeys. Separate target checks appear as `not_run` in the session and build ZIP. Choose **All requested checks** when release depends on observing target behavior. Use **Retry build** after fixing a local prerequisite. **Verify a new build** on a blocked assessment opens a saved, editable build draft in the same project. The original request is available for reference. **Save draft** keeps the brief without starting a session.
-
-If an application fails its sandbox QA checks after passing the build gate, the Lead gives Development one repair round with the failing candidate and diagnostics. It checkpoints the request in Git, has the amended build independently reviewed, and reruns the same QA plan before release. Transport errors and timeouts follow the normal stage retry path.
 
 ## Runtime and data
 
