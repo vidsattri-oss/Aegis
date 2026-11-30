@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM node:24-bookworm-slim AS node
+FROM node:24.22.3-bookworm-slim AS node
 FROM python:3.12-slim-bookworm AS worker
 WORKDIR /opt/harness
 COPY aegis/__init__.py aegis/contracts.py aegis/role_tools.py ./aegis/
@@ -28,7 +28,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 pyth
     && rm -rf /var/lib/apt/lists/* \
     && ln -s ../lib/node_modules/npm/bin/npm-cli.js /usr/local/bin/npm \
     && node --version \
-    && pip install --no-cache-dir playwright==1.64.1
+    && pip install --no-cache-dir playwright==1.64.1 \
+    && playwright_node="$(python -c 'from importlib.metadata import distribution; print(distribution("playwright").locate_file("playwright/driver/node"))')" \
+    && test -x "$playwright_node" \
+    && ln -sf /usr/local/bin/node "$playwright_node"
 COPY aegis/__init__.py aegis/contracts.py aegis/role_tools.py ./aegis/
 COPY containers/role.py containers/runtime.py .
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 HOME=/tmp
