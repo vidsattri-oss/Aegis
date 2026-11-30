@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4
 
-from .contracts import require
+from .contracts import DEMO_PASSWORD, DEMO_PASSWORD_ENV, require
 from .usage import usd_amount
 
 
@@ -28,10 +28,34 @@ def encode(value):
 
 
 REDACT = re.compile(
-    r"(?i)(?:bearer[ \t]+[\w./+=-]{8,}|(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|AKIA)[\w-]{10,}|"
-    r"(?:(?:api[-_ ]?key|password|secret|token)\b[\"']?\s*[:=]\s*[\"']?)[\w./+=-]{8,}|"
+    r"(?i)(?:(?P<bearer>bearer[ \t]+[\w./+=-]{8,})|(?P<prefix>(?:sk-(?:proj-|ant-)?|gh[pousr]_|github_pat_|AKIA)[\w-]{10,})|"
+    r"\b(?P<field>api[-_ ]?key|password|secret|token)\b[\"']?\s*[:=]\s*(?P<quote>[\"']?)(?P<value>[\w./+=-]{8,})|"
     r"-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z ]*PRIVATE KEY-----)"
 )
+DEMO_ENV_KEY = rf"""\\?["']{DEMO_PASSWORD_ENV}\\?["']"""
+RUNTIME_CREDENTIAL = re.compile(
+    rf"(?:process\.env\.{DEMO_PASSWORD_ENV}|os\.(?:getenv|environ\.get)\(\s*{DEMO_ENV_KEY}\s*\)|"
+    rf"os\.environ\[\s*{DEMO_ENV_KEY}\s*\]|"
+    r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)+|"
+    r"crypto\.randomUUID\(\)|secrets\.token_(?:hex|urlsafe)\([0-9]{0,3}\))"
+    r"""(?=$|[\s;,\])}"']|\\[nrt"])"""
+)
+RUNTIME_CALL = re.compile(r"[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*\s*[\[(]")
+
+
+def redact_credential(match):
+    field = match["field"]
+    if field is None:
+        return "[REDACTED]"
+    if not match["quote"] and (RUNTIME_CREDENTIAL.match(match.string, match.start("value"))
+                               or RUNTIME_CALL.match(match.string, match.start("value"))):
+        return match[0]
+    following = match.string[match.end():match.end() + 2]
+    if field.casefold() == "password" and match["value"] == DEMO_PASSWORD and (
+        not following or following[0] in " \t\r\n\"'`,;)]}" or following in (r"\n", r"\r", r"\t", r'\"')
+    ):
+        return match[0]
+    return "[REDACTED]"
 
 
 class Redactor:
@@ -44,6 +68,20 @@ class Redactor:
             with self.lock:
                 self.keys.add(value)
 
+    def first_match(self, value):
+        with self.lock:
+            known = min((value.find(key) for key in self.keys if key in value), default=len(value))
+        for match in REDACT.finditer(value):
+            if match.start() >= known:
+                break
+            if redact_credential(match) == "[REDACTED]":
+                rules = {"bearer": "bearer credential", "prefix": "key prefix"}
+                rule = "credential-like assignment" if match["field"] else rules.get(match.lastgroup, "private key block")
+                return match.start(), rule
+        if known < len(value):
+            return known, "configured credential"
+        return None
+
     def __call__(self, value):
         if isinstance(value, dict):
             return {key: self(item) for key, item in value.items()}
@@ -54,13 +92,13 @@ class Redactor:
         with self.lock:
             for key in sorted(self.keys, key=len, reverse=True):
                 value = value.replace(key, "[REDACTED]")
-        return REDACT.sub("[REDACTED]", value)
+        return REDACT.sub(redact_credential, value)
 
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS projects (
  id TEXT PRIMARY KEY, name TEXT NOT NULL, description TEXT NOT NULL, created TEXT NOT NULL,
- github_url TEXT, github_branch TEXT, budget_usd REAL, budget_hold TEXT
+ github_url TEXT, github_branch TEXT, local_folder TEXT, budget_usd REAL, budget_hold TEXT
 );
 CREATE TABLE IF NOT EXISTS sessions (
  id TEXT PRIMARY KEY, project_id TEXT NOT NULL REFERENCES projects(id), prompt TEXT NOT NULL,
@@ -150,7 +188,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if "reply_to" not in {column["name"] for column in db.execute("PRAGMA table_info(messages)")}:
                 db.execute("ALTER TABLE messages ADD COLUMN reply_to INTEGER REFERENCES messages(id)")
-            for table, fields in (("projects", ("github_url", "github_branch", "budget_hold")),
+            for table, fields in (("projects", ("github_url", "github_branch", "local_folder", "budget_hold")),
                                   ("sessions", ("github_base", "github_commit", "github_published"))):
                 columns = {column["name"] for column in db.execute(f"PRAGMA table_info({table})")}
                 for field in fields:
@@ -210,11 +248,11 @@ class Store:
             db.execute("INSERT OR IGNORE INTO settings VALUES ('workspace_id',?)", (encode(uid()),))
             return json.loads(db.execute("SELECT value FROM settings WHERE key='workspace_id'").fetchone()[0])
 
-    def project(self, name, description, *, project_id=None, github_url=None, github_branch=None):
+    def project(self, name, description, *, project_id=None, github_url=None, github_branch=None, local_folder=None):
         project_id = project_id or uid()
-        self.write("""INSERT INTO projects(id,name,description,created,github_url,github_branch)
-                      VALUES (?,?,?,?,?,?)""",
-                   (project_id, self.redact(name), self.redact(description), now(), github_url, github_branch))
+        self.write("""INSERT INTO projects(id,name,description,created,github_url,github_branch,local_folder)
+                      VALUES (?,?,?,?,?,?,?)""",
+                   (project_id, self.redact(name), self.redact(description), now(), github_url, github_branch, local_folder))
         return self.row("SELECT * FROM projects WHERE id=?", (project_id,))
 
     def projects(self):
@@ -318,6 +356,8 @@ class Store:
             excerpt = next((item for item in (output, payload.get("message"), error, payload.get("event"),
                                               payload.get("status"), payload.get("commit"), payload.get("url"))
                             if isinstance(item, str) and item), "")
+            if row["kind"] == "provider_backoff":
+                excerpt = f"Rate limited. Waiting {payload.get('wait_seconds', 0):g} seconds before retry {payload.get('retry', 0)}."
             events.append({**row, "tool": payload.get("tool"), "model": payload.get("model"), "excerpt": excerpt[:650]})
         return {"events": events, "before": events[-1]["id"] if after is None and len(scoped) > limit else None}
 
@@ -392,6 +432,23 @@ class Store:
             input_tokens,output_tokens,model_cost,compute_cost,vendor_cost,vendor_estimate_cost,unpriced_calls
             FROM attempts WHERE session_id=? ORDER BY started,rowid""",
             (session_id,))
+        models = {}
+        for event in self.rows("""SELECT attempt_id,json_extract(payload,'$.model') AS model
+            FROM events WHERE session_id=? AND kind='tool_call'
+            AND json_extract(payload,'$.tool') IN ('model.chat','lead.chat') ORDER BY id""", (session_id,)):
+            models[event["attempt_id"]] = event["model"]
+        latest = {event["attempt_id"]: event for event in self.rows("""SELECT id,attempt_id,time,kind,
+            json_extract(payload,'$.tool') AS tool,json_extract(payload,'$.message') AS message,
+            json_extract(payload,'$.event') AS event,json_extract(payload,'$.wait_seconds') AS wait_seconds
+            FROM events WHERE session_id=? AND id IN (
+                SELECT MAX(id) FROM events WHERE session_id=? AND attempt_id IS NOT NULL GROUP BY attempt_id)
+            """, (session_id, session_id))}
+        errors = {row["id"]: row["trace"].get("message") for row in self.rows(
+            "SELECT id,trace FROM attempts WHERE session_id=? AND trace IS NOT NULL", (session_id,))}
+        for agent in session["agents"]:
+            agent["model"] = models.get(agent["id"])
+            agent["latest_event"] = latest.get(agent["id"])
+            agent["error"] = errors.get(agent["id"])
         stages = self.rows("SELECT * FROM gates WHERE session_id=? ORDER BY rowid", (session_id,))
         for gate in stages:
             artifact = gate.get("artifact")

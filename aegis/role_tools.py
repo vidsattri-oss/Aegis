@@ -122,8 +122,10 @@ def invoke(role, tool, arguments):
 
     evidence = arguments.get("evidence", {})
     stage = arguments.get("stage")
-    require(isinstance(evidence, dict) and evidence.get("contract") == "passed", "Missing passing contract evidence")
+    validation = "schema_validation" if stage == "qa" else "contract"
+    require(isinstance(evidence, dict) and evidence.get(validation, evidence.get("contract")) == "passed",
+            "Missing passing schema validation evidence" if stage == "qa" else "Missing passing contract evidence")
     if stage in ("development", "qa", "deploy"):
         require(evidence.get("exitCode") == 0, "Missing successful sandbox execution")
-    return {"reviewed_stage": stage, "contract": "passed", "execution": evidence.get("execution"),
+    return {"reviewed_stage": stage, validation: "passed", "execution": evidence.get("execution"),
             "evidence_keys": sorted(evidence)}

@@ -5,7 +5,9 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
+import subprocess
 import threading
 from html import escape
 from contextlib import contextmanager
@@ -41,6 +43,22 @@ class HTTPFailure(Exception):
         self.status = status
 
 
+def pick_project_folder():
+    picker = shutil.which("zenity")
+    require(picker, "Install Zenity to open the system folder picker")
+    try:
+        result = subprocess.run([picker, "--file-selection", "--directory", "--title=Choose or create a project folder"],
+                                capture_output=True, text=True, timeout=180)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Folder selection timed out. Open the folder picker again.") from None
+    if result.returncode == 1 and not result.stderr.strip():
+        return None
+    require(result.returncode == 0, "The folder picker could not open. Start Aegis in your desktop session.")
+    path = Path(result.stdout.removesuffix("\n"))
+    require(path.is_absolute() and path.is_dir(), "Select an existing folder in the system picker")
+    return path.resolve()
+
+
 class WorkspaceServer(ThreadingHTTPServer):
     daemon_threads = True
 
@@ -48,9 +66,36 @@ class WorkspaceServer(ThreadingHTTPServer):
         self.lead = lead
         self.csrf = secrets.token_urlsafe(32)
         self.bound = threading.BoundedSemaphore(24)
+        self.folder_lock = threading.Lock()
+        self.folder_selection = None
         super().__init__(address, Handler)
         self.host_header = f"127.0.0.1:{self.server_port}"
         self.base_url = "http://" + self.host_header
+
+    def select_project_folder(self):
+        if not self.folder_lock.acquire(blocking=False):
+            raise HTTPFailure(409, "The project folder picker is already open")
+        try:
+            folder = pick_project_folder()
+            if folder is None:
+                return {"folder": None}
+            token = secrets.token_urlsafe(24)
+            self.folder_selection = (token, folder)
+            return {"folder": str(folder), "selection": token}
+        finally:
+            self.folder_lock.release()
+
+    def create_project(self, data):
+        fields = (data.get("name"), data.get("description", ""), data.get("github_url"), data.get("github_branch"))
+        token = data.get("folder_selection")
+        if token is None:
+            return self.lead.create_project(*fields)
+        with self.folder_lock:
+            require(isinstance(token, str) and self.folder_selection and token == self.folder_selection[0],
+                    "Choose the local folder again")
+            project = self.lead.create_project(*fields, folder=self.folder_selection[1])
+            self.folder_selection = None
+            return project
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -137,7 +182,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/api/workspace":
             self.json({"csrf": self.server.csrf, "workspace_id": lead.workspace, "projects": store.projects(),
                        "provider": lead.provider(), "memory": store.memory_health(),
-                       "capabilities": {"github_projects": True, "project_budgets": True, "verify_build": True, "build_draft": True,
+                       "capabilities": {"github_projects": True, "local_projects": True, "project_budgets": True, "verify_build": True, "build_draft": True,
                                         "github_racedays": True, "raceday_budgets": True}})
         elif path == "/api/extensions":
             self.json(lead.extensions())
@@ -252,8 +297,9 @@ class Handler(BaseHTTPRequestHandler):
     def change(self, path, data):
         lead, store = self.server.lead, self.server.lead.store
         if path == "/api/projects":
-            self.json(lead.create_project(data.get("name"), data.get("description", ""),
-                                          data.get("github_url"), data.get("github_branch")), 201)
+            self.json(self.server.create_project(data), 201)
+        elif path == "/api/projects/select-folder":
+            self.json(self.server.select_project_folder())
         elif path == "/api/provider":
             self.json(lead.configure(data))
         elif path == "/api/provider/models":
@@ -306,7 +352,7 @@ class Handler(BaseHTTPRequestHandler):
                 lead.cancel(session_id)
                 self.json({"cancelled": True}, 202)
             elif action == "retry":
-                lead.retry(session_id)
+                lead.retry(session_id, role_models=data.get("role_models"))
                 self.json({"queued": True}, 202)
             elif action == "preview":
                 self.json({"url": lead.change_preview(session_id, data.get("start") is True)})

@@ -2,6 +2,7 @@ import http.client
 import io
 import json
 import os
+import subprocess
 import tempfile
 import threading
 import unittest
@@ -78,6 +79,50 @@ class WorkspaceAPITest(unittest.TestCase):
         with workspace_lock(self.data), self.assertRaisesRegex(SystemExit, "already open"):
             with workspace_lock(self.data):
                 self.fail("Two writers acquired the workspace lock")
+
+    def test_local_project_imports_only_source_from_the_desktop_selection(self):
+        home = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        folder = home / "Local project"
+        folder.mkdir()
+        (folder / "index.html").write_text("<h1>Local source</h1>\n", encoding="utf-8")
+        (folder / ".env").write_text("Private settings", encoding="utf-8")
+        (folder / "credentials.json").write_text("Private credentials", encoding="utf-8")
+        (folder / "raw.bin").write_bytes(b"\x00\x03")
+        (home / "outside.txt").write_text("Outside project", encoding="utf-8")
+        (folder / "linked.txt").symlink_to(home / "outside.txt")
+        (folder / "node_modules").mkdir()
+        (folder / "node_modules" / "dependency.js").write_text("dependency", encoding="utf-8")
+
+        with patch("aegis.server.shutil.which", return_value="/usr/bin/zenity"), patch(
+            "aegis.server.subprocess.run", return_value=subprocess.CompletedProcess([], 0, str(folder) + "\n", "")
+        ) as picker:
+            status, _, body = self.post("/api/projects/select-folder", {})
+        self.assertEqual(status, 200)
+        self.assertIn("--directory", picker.call_args.args[0])
+        selected = json.loads(body)
+        self.assertEqual(selected["folder"], str(folder))
+        self.assertEqual(self.post("/api/projects", {"name": "Unselected", "folder_selection": str(home)})[0], 400)
+
+        project_data = {"name": "Local source", "folder_selection": selected["selection"]}
+        self.assertEqual(self.post("/api/projects", project_data | {"github_url": "https://github.com/example/repo"})[0], 400)
+        status, _, body = self.post("/api/projects", project_data)
+        self.assertEqual(status, 201, body)
+        project = json.loads(body)
+        self.assertEqual(project["local_folder"], str(folder))
+        imported = self.lead.repo.root / "projects" / project["id"] / "app"
+        self.assertEqual(sorted(path.name for path in imported.iterdir()), ["index.html"])
+        self.assertEqual((imported / "index.html").read_bytes(), (folder / "index.html").read_bytes())
+        self.assertEqual(self.post("/api/projects", project_data)[0], 400)
+
+        empty = home / "New folder"
+        empty.mkdir()
+        with patch("aegis.server.pick_project_folder", side_effect=[None, empty]):
+            self.assertIsNone(json.loads(self.post("/api/projects/select-folder", {})[2])["folder"])
+            selected = json.loads(self.post("/api/projects/select-folder", {})[2])
+        status, _, body = self.post("/api/projects", {"name": "New folder", "folder_selection": selected["selection"]})
+        self.assertEqual(status, 201, body)
+        self.assertEqual(json.loads(body)["local_folder"], str(empty))
+        self.assertEqual(list(empty.iterdir()), [])
 
     def test_saved_build_draft_preserves_the_parent_and_does_not_launch(self):
         project = self.remote.create("Follow-up fixture")

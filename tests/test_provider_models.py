@@ -2,6 +2,7 @@ import io
 import json
 import os
 import tempfile
+import time
 import unittest
 from contextlib import closing, redirect_stdout
 from pathlib import Path
@@ -12,7 +13,7 @@ from aegis import demo
 from aegis.cli import main
 from aegis.contracts import PERSONAS
 from aegis.credentials import ProviderCredentials
-from aegis.engine import Lead, discover_models
+from aegis.engine import Lead, ModelResponseTimeout, discover_models, with_model_pool
 from aegis.integrations import complete, list_provider_models, provider_settings
 from aegis.store import Store
 
@@ -80,6 +81,27 @@ class ProviderModelsTest(unittest.TestCase):
             self.assertEqual(request.call_count, 1)
             self.assertEqual(request.call_args.args[0], DEPLOYMENTS)
 
+    def test_foundry_deepseek_completion_returns_the_answer_and_keeps_usage(self):
+        settings = provider_settings({"kind": "foundry", "endpoint": FOUNDRY_PROJECT, "model": "team-reasoning"})
+        answer = '{"ok":true}'
+        literal_tag = '{"example":"</think>"}'
+        cases = (
+            (f"Fixture reasoning\n</think>\n{answer}", answer),
+            (f"Fixture reasoning</think>\n{answer}", answer),
+            (f"<think>Fixture reasoning</think>\n```json\n{answer}\n```", answer),
+            (answer, answer),
+            (literal_tag, literal_tag),
+            (f"```json\n{literal_tag}\n```", literal_tag),
+        )
+        for content, expected in cases:
+            with self.subTest(content=content):
+                response = {"model": "DeepSeek-V3.2-Speciale", "choices": [{"message": {"content": content}}],
+                            "usage": {"prompt_tokens": 35, "completion_tokens": 59}}
+                with patch("aegis.integrations.request", return_value=(json.dumps(response).encode(), "application/json")):
+                    result, usage = complete(settings, "fixture-provider-secret", "Test", {}, 5)
+                self.assertEqual(result, expected)
+                self.assertEqual(usage, (35, 59))
+
     def test_cli_models_prints_foundry_deployment_names(self):
         config = {"AEGIS_PROVIDER": "foundry", "AEGIS_ENDPOINT": FOUNDRY_PROJECT, "AEGIS_API_KEY": "fixture-key"}
         response = b'{"value":[{"type":"ModelDeployment","name":"team-chat","modelName":"foundation-model"}]}'
@@ -97,8 +119,13 @@ class ProviderModelsTest(unittest.TestCase):
 
         def model(settings, key, persona, data, timeout):
             self.assertEqual(key, "workspace-foundry-key")
+            if data.get("task") == "choose_agent_model":
+                return json.dumps({"model": "chat-b", "reason": "Suitable for the assigned fixture task."}), (1, 1)
             role = next(role for role, instruction in PERSONAS.items() if persona.startswith(instruction))
+            first_for_role = all(previous_role != role for previous_role, _ in calls)
             calls.append((role, settings["model"]))
+            if first_for_role and role in ("lead", "development"):
+                raise TimeoutError("Fixture provider response timed out")
             if role == "review":
                 value = {"passed": True, "checks": ["Verified the contract."], "feedback": "Accepted."}
             elif "Propose the next high-value evidence" in persona:
@@ -129,11 +156,86 @@ class ProviderModelsTest(unittest.TestCase):
             result = test_workspace.WorkspaceTest.completed(lead, sid)
             self.assertEqual(result["state"], "completed", result["error"])
             self.assertEqual({alias for _, alias in calls}, {"chat-a", "chat-b"})
-            self.assertEqual(dict(calls)["development"], "chat-b")
+            self.assertCountEqual([alias for role, alias in calls if role == "lead"], ["chat-a", "chat-b"])
+            self.assertEqual([alias for role, alias in calls if role == "development"], ["chat-b", "chat-b"])
             self.assertEqual(dict(calls)["review"], "chat-a")
             logs = lead.store.telemetry(sid, role="development")["events"]
             self.assertTrue(any(event["tool"] == "model.chat" and event["model"] == "chat-b" for event in logs))
             self.assertNotIn("workspace-foundry-key", repr(result))
+
+    def test_lead_selects_an_agent_model_and_records_its_reason(self):
+        calls = []
+        candidates = []
+        timeout_large = False
+
+        def model(settings, key, persona, data, timeout):
+            calls.append((settings["model"], data))
+            if data.get("task") == "choose_agent_model":
+                self.assertEqual(data["role"], "development")
+                candidates.append({item["id"] for item in data["available_models"]})
+                return json.dumps({"model": "large", "reason": "Fits this implementation assignment."}), (1, 1)
+            if timeout_large and settings["model"] == "large":
+                raise TimeoutError("Fixture deployment timed out")
+            return '{"summary":"Fixture response"}', (2, 2)
+
+        with tempfile.TemporaryDirectory() as directory, closing(Lead(
+            directory, docker=test_workspace.DockerFixture(), model=model, keyring=KeyringFixture()
+        )) as lead:
+            base = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "small"})
+            provider = with_model_pool(base, [{"id": "small", "chat": True}, {"id": "large", "chat": True},
+                                             {"id": "medium", "chat": True},
+                                             {"id": "vectors", "chat": False}], {})
+            project = lead.store.project("Lead selection", "")
+            sid = lead.store.session(project["id"], "Implement the local app.", provider)
+            session = lead.get(sid)
+            session["execution"] = lead.execution_settings()
+            data = {"stage": "development", "assignment": "Implement the source", "retry_context": None}
+            until = time.monotonic() + 10
+            with lead.agent(session, "development", "development", 1, data, until) as agent:
+                for _ in range(2):
+                    lead.ask_model(session, "development", data, agent, until, False)
+            self.assertEqual(len(calls), 3)
+            self.assertEqual([alias for alias, _ in calls[1:]], ["large", "large"])
+            event = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_selected'", (sid,))
+            self.assertEqual(event["payload"]["model"], "large")
+            self.assertEqual(event["payload"]["message"], "Fits this implementation assignment.")
+            timeout_large = True
+            until = time.monotonic() + 10
+            with self.assertRaises(ModelResponseTimeout):
+                with lead.agent(session, "development", "development", 2, data, until) as agent:
+                    lead.ask_model(session, "development", data, agent, until, False)
+            with lead.agent(session, "development", "development", 3, data, until) as agent:
+                lead.ask_model(session, "development", data, agent, until, False)
+            self.assertEqual(candidates, [{"small", "medium", "large"}] * 2 + [{"small", "medium"}])
+            self.assertTrue(all(alias in candidates[-1] for alias, _ in calls[-2:]))
+            timeout_event = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_timeout'", (sid,))
+            self.assertEqual(timeout_event["payload"]["model"], "large")
+
+    def test_retry_can_assign_a_new_deployment_to_one_role(self):
+        with tempfile.TemporaryDirectory() as directory, closing(Lead(
+            directory, docker=test_workspace.DockerFixture(), keyring=KeyringFixture()
+        )) as lead:
+            base = provider_settings({"kind": "foundry", "endpoint": FOUNDRY_PROJECT, "model": ""})
+            saved = with_model_pool(base, [{"id": "old", "chat": True}], {"review": "old"})
+            current = with_model_pool(base, [{"id": "old", "chat": True}, {"id": "gpt-6-luna", "chat": True}], {})
+            lead.store.set("provider", current)
+            project = lead.store.project("Model refresh", "")
+            sid = lead.store.session(project["id"], "Build a local app", saved)
+            lead.store.update(sid, state="failed", stage="development")
+            with patch.object(lead, "submit") as submit:
+                with self.assertRaisesRegex(ValueError, "missing from the project's chat deployments"):
+                    lead.retry(sid, role_models={"development": "unknown"})
+                self.assertEqual(lead.get(sid)["state"], "failed")
+                lead.retry(sid, role_models={"development": "gpt-6-luna"})
+                submit.assert_called_once_with(sid)
+            updated = lead.get(sid)
+            self.assertEqual(updated["state"], "queued")
+            self.assertEqual(updated["provider"]["role_models"], {"review": "old", "development": "gpt-6-luna"})
+            self.assertEqual(lead.store.setting("provider"), current)
+            lead.store.update(sid, state="failed")
+            with patch.object(lead, "submit"):
+                lead.retry(sid, role_models={"development": None})
+            self.assertEqual(lead.get(sid)["provider"]["role_models"], {"review": "old"})
 
     def test_saved_credentials_survive_restart_and_are_scoped_by_endpoint(self):
         provider = provider_settings({"kind": "compatible", "endpoint": "https://model.example/v1", "model": "alias"})

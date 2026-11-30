@@ -12,7 +12,7 @@ from unittest.mock import patch
 from zipfile import ZipFile
 
 from aegis import demo
-from aegis.contracts import PERSONAS, STAGES, manifest, validate
+from aegis.contracts import DEMO_PASSWORD, DEMO_PASSWORD_ENV, PERSONAS, STAGES, manifest, validate
 from aegis.engine import Lead, TERMINAL, model_for_role, with_model_pool
 from aegis.integrations import fetch_source, packages, provider_settings
 from aegis.role_tools import invoke
@@ -95,7 +95,8 @@ class WorkspaceTest(unittest.TestCase):
 
     @staticmethod
     def completed(lead, sid):
-        expires = time.monotonic() + 45
+        # Coverage instruments each worker subprocess, including those started during retries.
+        expires = time.monotonic() + 90
         while time.monotonic() < expires:
             result = lead.get(sid)
             if result["state"] in TERMINAL:
@@ -206,6 +207,9 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(event["payload"]["name"], "First")
 
     def test_scoped_specialists_distribute_models_and_validate_source_handoffs(self):
+        for role in ("developer", "unsupported", None, [], {}):
+            with self.subTest(role=role), self.assertRaisesRegex(ValueError, "Unknown agent role"):
+                validate(role, {"summary": "A summary alone"})
         lead = self.lead(DockerFixture())
         project = lead.create_project("Scoped specialists")
         sid = lead.store.session(project["id"], "Review the changed board", provider_settings({"kind": "demo"}))
@@ -219,6 +223,12 @@ class WorkspaceTest(unittest.TestCase):
                                             ("Layout", "Check layout", "styles.css"))
         ]
         validate("lead", plan)
+        for missing in ("stage", "criterion", "paths", "deliverable"):
+            incomplete = {key: value for key, value in plan["specialists"][0].items() if key != missing}
+            with self.subTest(missing=missing), self.assertRaisesRegex(ValueError, "specialist assignment"):
+                validate("lead", {**plan, "specialists": [incomplete]})
+        with self.assertRaisesRegex(ValueError, "specialist assignment"):
+            validate("lead", {**plan, "specialists": [{"name": "Old", "persona": "Review", "assignment": "Check"}]})
         with self.assertRaisesRegex(ValueError, "Unknown specialist stage or criterion"):
             validate("lead", {**plan, "specialists": [{**plan["specialists"][0], "criterion": "AC99"}]})
         with self.assertRaisesRegex(ValueError, "Unknown specialist stage or criterion"):
@@ -235,6 +245,8 @@ class WorkspaceTest(unittest.TestCase):
 
         def report(_session, _role, data, agent, _until, _sample):
             assignment = data["specialist"]
+            self.assertIn("Specialist role " + assignment["name"], agent["persona"])
+            self.assertIn("Expertise " + assignment["persona"], agent["persona"])
             path = assignment["paths"][0]
             self.assertEqual(set(data["source"]), {path})
             self.assertEqual([item["id"] for item in data["criteria"]], ["AC1"])
@@ -254,11 +266,42 @@ class WorkspaceTest(unittest.TestCase):
         self.assertIn("assigned source excerpt", skipped["payload"]["message"])
 
     def test_pipeline_retries_qa_and_merges_its_verified_build(self):
-        docker = DockerFixture(failures=1)
+        class RuntimeEvidenceDocker(DockerFixture):
+            def execute(self, name, workspace, role, source, checks, timeout, log, *, resources=None):
+                if role == "qa" and self.failures == 0:
+                    log('Observed HTTP 200. bearer sample-sensitive-value\n' + 'x' * 17_000 + '\nQA assertion passed.')
+                return super().execute(name, workspace, role, source, checks, timeout, log, resources=resources)
+
+        docker = RuntimeEvidenceDocker(failures=1)
         lead = self.lead(docker)
         project = lead.store.project("Workshop", "")
-        sid = lead.launch(project["id"], "", sample=True)
-        result = self.completed(lead, sid)
+        ask = lead.ask_model
+
+        def verify_reviewer_input(session, role, data, agent, until, sample, **options):
+            if role == "review" and data["stage"] == "qa":
+                evidence = data["evidence"]
+                self.assertEqual(evidence["schema_validation"], "passed")
+                self.assertNotIn("contract", evidence)
+                self.assertEqual(data["verified_evidence"]["schema_validation"], "passed")
+                self.assertEqual(evidence["runtime_scope"]["environment"], "local sandbox")
+                self.assertTrue(evidence["runtime_scope"]["runner_executed_browser_journeys"])
+                submission = data["candidate"]
+                self.assertIn("local sandbox runner completed", submission["summary"])
+                self.assertEqual(submission["planned_checks"], demo.EXAMPLES["qa"]["checks"])
+                self.assertEqual(submission["execution_report"]["scope"], evidence["runtime_scope"])
+                self.assertEqual(submission["execution_report"]["exit_code"], 0)
+                self.assertTrue(submission["execution_report"]["output_available"])
+                self.assertNotIn("status", submission["execution_report"])
+                output = evidence["runtime_output"]
+                self.assertTrue(output["truncated"])
+                self.assertIn("Observed HTTP 200. [REDACTED]", output["text"])
+                self.assertIn("QA assertion passed.", output["text"])
+                self.assertNotIn("sample-sensitive-value", output["text"])
+            return ask(session, role, data, agent, until, sample, **options)
+
+        with patch.object(lead, "ask_model", side_effect=verify_reviewer_input):
+            sid = lead.launch(project["id"], "", sample=True)
+            result = self.completed(lead, sid)
         self.assertEqual(result["state"], "completed", result["error"])
         self.assertEqual([gate["stage"] for gate in result["gates"]], ["lead", *STAGES])
         self.assertTrue(all(gate["state"] == "passed" and gate["commit_sha"] for gate in result["gates"]))
@@ -270,6 +313,9 @@ class WorkspaceTest(unittest.TestCase):
         self.assertEqual(len(docker.names), len({name for name, _ in docker.names}))
         qa = [agent for agent in result["agents"] if agent["role"] == "qa"]
         self.assertEqual([agent["status"] for agent in qa], ["Retried", "Success"])
+        self.assertEqual(result["gates"][-2]["artifact"]["execution_report"]["attempt_id"], qa[-1]["id"])
+        report = lead.store.row("SELECT payload FROM events WHERE attempt_id=? AND kind='qa_execution_report'", (qa[-1]["id"],))
+        self.assertEqual(report["payload"], result["gates"][-2]["artifact"]["execution_report"])
         log = lead.store.rows("SELECT payload FROM events WHERE attempt_id=? AND kind='execution_log'", (qa[0]["id"],))
         self.assertIn("[REDACTED]", log[0]["payload"]["output"])
         branch = lead.repo.git(lead.repo.root, "branch", "--merged", "main").stdout
@@ -369,6 +415,51 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(second["github_base"], commit)
             self.assertTrue(all(revision == 1 for revision in observed.values()), observed)
 
+    def test_empty_github_project_can_publish_a_first_session(self):
+        root = Path(self.temporary.name)
+        upstream = root / "upstream"
+        git = Repository.git
+        git(root, "init", "--bare", "--initial-branch=main", str(upstream))
+        url = "https://github.com/example/empty.git"
+
+        def local_transport(cwd, *args, **options):
+            return git(cwd, *(str(upstream) if arg == url else arg for arg in args), **options)
+
+        def model(settings, key, persona, data, timeout):
+            if persona.startswith(PERSONAS["review"]):
+                value = {"passed": True, "checks": ["Verified generated source"], "feedback": "Approved."}
+            elif data["stage"] == "research" and "round" in data:
+                value = {"done": bool(data["evidence"]), "urls": [] if data["evidence"] else [demo.SOURCE]}
+            else:
+                value = demo.EXAMPLES[data["stage"]]
+            return json.dumps(release_verdict(data, value)), (0, 0)
+
+        lead = self.lead(DockerFixture(), model=model, scan=lambda *_: [],
+                         fetch=lambda url, *_: {"url": url, "excerpt": "Verified source fixture."})
+        lead.configure({"kind": "compatible", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        with patch.object(lead.repo, "git", side_effect=local_transport):
+            project = lead.create_project("Empty GitHub project", repository=url)
+            base = lead.repo.github_head(project["id"])
+            self.assertEqual(lead.repo.github_inventory(base), {})
+            self.assertEqual(git(upstream, "for-each-ref").stdout, "")
+
+            sid = lead.launch(project["id"], demo.PROMPT)
+            session = self.completed(lead, sid)
+            self.assertEqual(session["state"], "completed", session["error"])
+            self.assertEqual(session["github_base"], base)
+            self.assertEqual(git(upstream, "for-each-ref").stdout, "")
+            published = lead.publish(sid)
+            commit = git(upstream, "rev-parse", published["branch"]).stdout.strip()
+            self.assertEqual(commit, session["github_commit"])
+
+            with self.assertRaisesRegex(ValueError, "no readable default branch"):
+                lead.create_project("Missing default", repository=url)
+            explicit = lead.create_project("Explicit source", repository=url, branch=published["branch"])
+            self.assertEqual(lead.repo.github_head(explicit["id"]), commit)
+            git(upstream, "symbolic-ref", "HEAD", "refs/heads/" + published["branch"])
+            default = lead.create_project("Default source", repository=url)
+            self.assertEqual(lead.repo.github_head(default["id"]), commit)
+
     def test_github_repository_urls_cannot_supply_credentials_or_another_host(self):
         for value in ("file:///tmp/repo", "https://github.com.evil.test/user/repo",
                       "https://token@github.com/user/repo", "https://github.com/user/repo?token=secret"):
@@ -415,6 +506,275 @@ class WorkspaceTest(unittest.TestCase):
         after = lead.store.telemetry(sid, before=first["before"], limit=3)
         self.assertEqual(len(after["events"]), 3)
         self.assertLess(after["events"][0]["id"], first["events"][-1]["id"])
+        selected = next(agent for agent in result["agents"] if agent["id"] == retry)
+        self.assertIn("time", selected["latest_event"])
+        self.assertIn("Browser fixture expired", selected["error"])
+        lead.store.event(sid, "tool_call", {"tool": "model.chat", "model": "fixture-model"}, retry)
+        lead.store.event(sid, "provider_backoff", {"model": "fixture-model", "wait_seconds": 4, "retry": 2}, retry)
+        updated = lead.store.summary(sid)
+        selected = next(agent for agent in updated["agents"] if agent["id"] == retry)
+        self.assertEqual(selected["model"], "fixture-model")
+        self.assertEqual(selected["latest_event"]["kind"], "provider_backoff")
+        self.assertEqual(selected["latest_event"]["wait_seconds"], 4)
+        page = lead.store.telemetry(sid, attempt=retry)
+        self.assertIn("Waiting 4 seconds", page["events"][0]["excerpt"])
+        self.assertEqual(page["events"][0]["time"], selected["latest_event"]["time"])
+
+    def test_model_responses_with_potential_credentials_are_never_logged(self):
+        decoded_only = r'{"summary":"Unpublished draft","files":{"case.py":"# password: \u0066ixture-value"}}'
+        serialized_only = '{"summary":"Unpublished draft","password":"fixture-value"}'
+        mixed = r'{"summary":"Unpublished draft","passw\u006frd":"fixture-value","files":{"case.py":"token = \u0061nother-value"}}'
+        public_fixture = {"summary": "Local sign-in", "files": {
+            "README.md": f"Demo password: {DEMO_PASSWORD}\nLocal testing only.",
+            "login.js": ("const password = process.env.AEGIS_DEMO_PASSWORD;\nconst token = crypto.randomUUID();\n"
+                         "const demoPassword = process.env.AEGIS_DEMO_PASSWORD;\n"
+                         "sessions[user].token = crypto.randomBytes(24).toString('hex');\n"
+                         "const account = { password: config.demoPassword };"),
+            "login.py": 'password = os.getenv("AEGIS_DEMO_PASSWORD")\nsecret = secrets.token_urlsafe(32)',
+        }}
+        candidates = iter((decoded_only, serialized_only, mixed, json.dumps(public_fixture)))
+
+        def model(config, key, persona, data, timeout):
+            self.assertIn(f"{DEMO_PASSWORD_ENV}={DEMO_PASSWORD}", persona)
+            self.assertIn("keep demo sign-in disabled when it is unset", persona)
+            return next(candidates), (2, 2)
+
+        lead = self.lead(DockerFixture(), model=model)
+        project = lead.store.project("Credential handling fixture", "")
+        provider = provider_settings({"kind": "compatible", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        sid = lead.store.session(project["id"], "Build a local example.", provider)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        self.assertEqual(lead.store.redact(decoded_only), decoded_only)
+        self.assertEqual(lead.store.redact(json.loads(serialized_only)), json.loads(serialized_only))
+
+        for number in (1, 2, 3):
+            until = time.monotonic() + 10
+            with self.subTest(attempt=number):
+                with self.assertRaisesRegex(ValueError, "Regenerate without private credential values") as failure:
+                    with lead.agent(session, "development", "development", number, {}, until) as agent:
+                        lead.ask_model(session, "development", {}, agent, until, False)
+                candidate = failure.exception.redacted_candidate
+                if number == 1:
+                    self.assertEqual(candidate["files"]["case.py"], "# [REDACTED]")
+                else:
+                    self.assertIsNone(candidate)
+
+        results = lead.store.rows("SELECT payload FROM events WHERE session_id=? AND kind='tool_result' ORDER BY id",
+                                  (sid,))
+        self.assertEqual(len(results), 3)
+        for row in results:
+            self.assertIn("Candidate appeared to contain a secret", row["payload"]["error"])
+            self.assertEqual(row["payload"]["usage"], [2, 2])
+            self.assertNotIn("output", row["payload"])
+        self.assertIn("case.py (line 1, credential-like assignment)", results[0]["payload"]["error"])
+        self.assertNotIn("fixture-value", repr(results))
+        self.assertNotIn("Unpublished draft", repr(lead.store.rows("SELECT * FROM events WHERE session_id=?", (sid,))))
+
+        until = time.monotonic() + 10
+        with lead.agent(session, "development", "development", 4, {}, until) as agent:
+            self.assertEqual(lead.ask_model(session, "development", {}, agent, until, False), public_fixture)
+        release_data = lead.context(session, "deploy", {"development": public_fixture}, {}, None, [])
+        self.assertEqual(release_data["approved"]["development"]["readme"], public_fixture["files"]["README.md"])
+        for private in (f"password: {DEMO_PASSWORD}-other", f"token: {DEMO_PASSWORD}", f"bearer {DEMO_PASSWORD}"):
+            self.assertNotIn(DEMO_PASSWORD, lead.store.redact(private))
+        for literal in ('token = "crypto.randomUUID()"', 'password = "private-fixture-value"'):
+            self.assertIn("[REDACTED]", lead.store.redact(literal))
+        lead.store.redact.add(DEMO_PASSWORD)
+        self.assertNotIn(DEMO_PASSWORD, lead.store.redact(public_fixture)["files"]["README.md"])
+
+    def test_developer_repairs_redacted_candidate_without_regenerating_valid_source(self):
+        calls = []
+
+        def model(settings, key, persona, data, timeout):
+            if persona.startswith(PERSONAS["review"]):
+                return json.dumps({"passed": True, "checks": ["Build evidence"], "feedback": "Accepted."}), (2, 2)
+            calls.append(data)
+            draft = copy.deepcopy(demo.EXAMPLES["development"])
+            if len(calls) == 1:
+                draft["files"]["app.js"] += '\n// password: private-fixture-value\n'
+            else:
+                prior = data["rejected_candidate"]
+                self.assertNotIn("private-fixture-value", json.dumps(prior))
+                self.assertIn("[REDACTED]", prior["files"]["app.js"])
+                self.assertEqual(prior["files"]["index.html"], demo.FILES["index.html"])
+                self.assertIn("Repair rejected_candidate", persona)
+                config = json.loads(draft["files"]["harness.json"])
+                draft["files"]["harness.json"] = json.dumps({**config, "description": "Local planner"})
+            return json.dumps(draft), (2, 2)
+
+        docker = DockerFixture()
+        lead = self.lead(docker, model=model, scan=lambda *_: [])
+        project = lead.store.project("Credential repair", "")
+        settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        sid = lead.store.session(project["id"], "Build a local planner.", settings)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        tree = lead.repo.checkout(session)
+        artifact = lead.run_stage(session, tree, "development", {"architecture": demo.EXAMPLES["architecture"]},
+                                  {}, False, None)
+        self.assertEqual(json.loads(artifact["files"]["harness.json"]), json.loads(demo.FILES["harness.json"]))
+        self.assertEqual(artifact["files"]["app.js"], demo.FILES["app.js"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(docker.executions, ["deploy"])
+        self.assertNotIn("private-fixture-value", repr(lead.store.rows("SELECT * FROM events WHERE session_id=?", (sid,))))
+        lead.repo.git(tree, "rm", "-f", lead.repo.artifact_path(session, "development"))
+        lead.repo.git(tree, "commit", "-m", "Fixture removes approval to exercise metadata recovery")
+        lead.store.gate(sid, "development", "failed", details={"error": "harness.json contains unsupported keys"})
+        recovered = lead.run_stage(session, tree, "development", {"architecture": demo.EXAMPLES["architecture"]},
+                                   {}, False, None)
+        self.assertEqual(recovered["files"], artifact["files"])
+        self.assertEqual(len(calls), 2)
+
+    def test_build_agents_see_offline_cache_availability_without_host_paths(self):
+        lead = self.lead(DockerFixture())
+        project = lead.store.project("Cache fixture", "")
+        sid = lead.store.session(project["id"], "Build a local app.", lead.provider())
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        with patch("aegis.engine.environment", side_effect=lambda name: "/fixture/wheels" if name == "AEGIS_WHEELHOUSE" else None):
+            for stage in ("lead", "architecture", "development"):
+                data = lead.context(session, stage, {}, {}, None, [])
+                self.assertEqual(data["offline_dependency_caches"], {"PyPI": True, "npm": False})
+                self.assertNotIn("/fixture/wheels", repr(data))
+            with lead.agent(session, "development", "development", 1, data, time.monotonic() + 10) as agent:
+                self.assertIn("If the runtime's cache is unavailable, use the standard library", agent["persona"])
+
+    def test_development_repairs_manifest_against_approved_architecture(self):
+        architecture = {**demo.EXAMPLES["architecture"], "runtime": "node", "mode": "artifact"}
+        wrong_runtime = {"summary": "Draft in the wrong runtime", "files": {
+            "harness.json": json.dumps({"runtime": "python", "mode": "artifact", "entrypoint": "main.py"}),
+            "main.py": 'print("fixture")', "test_main.py": "import unittest",
+        }}
+        corrected = {"summary": "Node artifact", "files": {
+            "harness.json": json.dumps({"runtime": "node", "mode": "artifact", "entry": "main.cjs"}),
+            "main.cjs": 'console.log("fixture");', "main.test.cjs": 'require("node:test")("fixture", () => {});',
+        }}
+        missing_entry = {**corrected["files"], "harness.json": json.dumps({"runtime": "node", "mode": "artifact"})}
+        with self.assertRaisesRegex(ValueError, 'requires an "entry" path'):
+            manifest(missing_entry, architecture=architecture)
+        inputs = []
+
+        def model(settings, key, persona, data, timeout):
+            if persona.startswith(PERSONAS["review"]):
+                return json.dumps({"passed": True, "checks": ["Build evidence"], "feedback": "Accepted."}), (2, 2)
+            inputs.append(data)
+            if len(inputs) == 1:
+                return json.dumps(wrong_runtime) + "\n{}", (2, 2)
+            return json.dumps(wrong_runtime if len(inputs) == 2 else corrected), (2, 2)
+
+        docker = DockerFixture()
+        lead = self.lead(docker, model=model, scan=lambda *_: [])
+        project = lead.store.project("Approved architecture fixture", "")
+        settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        sid = lead.store.session(project["id"], "Build a local artifact.", settings)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        artifact = lead.run_stage(session, lead.repo.checkout(session), "development", {"architecture": architecture}, {}, False, None)
+        self.assertEqual(artifact, corrected)
+        self.assertEqual(len(inputs), 3)
+        self.assertIn("Use runtime node and mode artifact", inputs[0]["runtime_contract"])
+        self.assertIn("exactly one JSON object", inputs[1]["retry_context"]["message"])
+        self.assertIn("requires runtime node and mode artifact", inputs[2]["retry_context"]["message"])
+        self.assertEqual(inputs[2]["rejected_candidate"], wrong_runtime)
+        self.assertEqual(docker.executions, ["deploy"])
+
+    def test_development_reconciles_scanner_only_review_without_rebuilding(self):
+        reviews = []
+        candidate = copy.deepcopy(demo.EXAMPLES["development"])
+        candidate["files"]["app.js"] += "\n// Negative fixture case: password: 'test'\n"
+
+        def model(settings, key, persona, data, timeout):
+            if not persona.startswith(PERSONAS["review"]):
+                return json.dumps(candidate), (2, 2)
+            reviews.append(data)
+            self.assertEqual(data["candidate"]["files"], candidate["files"])
+            self.assertEqual(data["evidence"]["credential_scan"]["matches"], 0)
+            self.assertEqual(data["evidence"]["credential_scan"]["status"], "passed")
+            if "review_correction" not in data:
+                verdict = {"passed": False, "checks": ["Credential scanner"],
+                           "feedback": "The scanner should flag a negative fixture case.", "rejection_basis": "credential_scan"}
+            else:
+                verdict = {"passed": True, "checks": ["Source and execution evidence"], "feedback": "Verified."}
+            return json.dumps(verdict), (2, 2)
+
+        docker = DockerFixture()
+        lead = self.lead(docker, model=model, scan=lambda *_: [])
+        project = lead.store.project("Credential review evidence", "")
+        settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        sid = lead.store.session(project["id"], "Build a local app.", settings)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        artifact = lead.run_stage(session, lead.repo.checkout(session), "development",
+                                  {"architecture": demo.EXAMPLES["architecture"]}, {}, False, None)
+        self.assertEqual(artifact, candidate)
+        self.assertEqual(len(reviews), 2)
+        self.assertEqual(docker.executions, ["deploy"])
+        self.assertTrue(lead.store.row("SELECT id FROM events WHERE session_id=? AND kind='review_evidence_conflict'", (sid,)))
+
+    def test_public_demo_password_is_supplied_only_to_build_test_and_preview(self):
+        fixture_env = f"{DEMO_PASSWORD_ENV}={DEMO_PASSWORD}"
+        for role in ("release", "qa_browser", "preview"):
+            args = Docker.args("container", "workspace", role, source=self.temporary.name)
+            self.assertIn(fixture_env, args)
+            self.assertIn("--network=none", args)
+        self.assertNotIn(fixture_env, Docker.args("container", "workspace", "lead"))
+
+    def test_planning_uses_configured_defaults_for_unsupported_sandbox_hints(self):
+        lead = self.lead(DockerFixture())
+        project = lead.store.project("Planning sizing fixture", "")
+        sid = lead.store.session(project["id"], demo.PROMPT, provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        tree = lead.repo.checkout(session)
+        sizes = {"design": "compact", "qa": "compact", "qa_browser": "tiny", "build": "compact"}
+
+        with patch.dict(demo.EXAMPLES["lead"], {"sandbox_sizes": sizes}):
+            plan = lead.run_stage(session, tree, "lead", {}, {}, True, None)
+
+        self.assertEqual(plan["sandbox_sizes"], {"build": "compact"})
+        self.assertEqual(session_profile("qa_browser", session["execution"], plan),
+                         profile("qa_browser", session["execution"]))
+        self.assertIsNotNone(lead.store.row("SELECT id FROM events WHERE session_id=? AND kind='sandbox_sizing_defaults'",
+                                            (sid,)))
+        gate = lead.store.row("SELECT state,details FROM gates WHERE session_id=? AND stage='lead'", (sid,))
+        self.assertEqual((gate["state"], gate["details"]["attempt"]), ("passed", 1))
+
+    def test_planning_retries_an_unsupplied_url_before_independent_review(self):
+        reference = "https://docs.example.test/requirements"
+        unknown = "https://staging.example.test/"
+        calls = []
+
+        def model(config, key, persona, data, timeout):
+            self.assertIn("explicit operator approval", persona)
+            failure = data["retry_context"]
+            if "independent QA reviewer" in persona:
+                calls.append("review")
+                self.assertIn("URL absent from the request", failure["message"])
+                self.assertEqual(data["verified_evidence"]["execution"], "not run")
+                self.assertNotIn(unknown, json.dumps(data["candidate"]))
+                return json.dumps({"passed": True, "checks": ["Only supplied references"], "feedback": "Accepted."}), (2, 2)
+            calls.append("lead")
+            draft = copy.deepcopy(demo.EXAMPLES["lead"])
+            draft["stages"]["qa"] = (f"Use [{reference}]({reference}) as a reference."
+                                      if failure else f"Assess the application at {unknown}.")
+            return json.dumps(draft), (2, 2)
+
+        docker = DockerFixture()
+        lead = self.lead(docker, model=model)
+        project = lead.store.project("Planning fixture", "")
+        provider = provider_settings({"kind": "compatible", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        sid = lead.store.session(project["id"], f"Build a local app using the requirements at {reference}.", provider)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        tree = lead.repo.checkout(session)
+
+        plan = lead.run_stage(session, tree, "lead", {}, {}, False, None)
+
+        self.assertEqual(calls, ["lead", "lead", "review"])
+        self.assertIn(reference, plan["stages"]["qa"])
+        self.assertNotIn(unknown, json.dumps(plan))
+        self.assertEqual(docker.executions, [])
 
     def test_live_contract_rejects_a_gate_before_starting_next_stage(self):
         calls = []
@@ -433,6 +793,8 @@ class WorkspaceTest(unittest.TestCase):
                 value = {"summary": "Bounded advice", "findings": ["Check network limits"],
                          "recommendations": ["Keep the app on loopback"]}
             elif "independent QA reviewer" in persona:
+                if stage in ("development", "qa", "deploy"):
+                    self.assertIn("explicitly permits the public fixture password " + DEMO_PASSWORD, persona)
                 if stage == "deploy":
                     self.assertIn("index.html", data["release_source"])
                     report = data["evidence"]["security_review"]
@@ -456,6 +818,8 @@ class WorkspaceTest(unittest.TestCase):
                                              "deliverable": "One recommendation for the architecture author"}]
                 if stage == "architecture":
                     self.assertEqual(data["specialist_evidence"][0]["report"]["summary"], "Bounded advice")
+                    if data["retry_context"]:
+                        self.assertEqual(data["rejected_candidate"]["summary"], demo.EXAMPLES["architecture"]["summary"])
                 if stage == "development":
                     self.assertIn("app.js", data["tool_feedback"]["result"]["syntax_checked"])
                     self.assertNotIn("specialist_evidence", data)

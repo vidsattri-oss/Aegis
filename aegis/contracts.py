@@ -8,6 +8,8 @@ LABELS = dict(zip(STAGES, ("Research", "Architecture", "Design", "Development", 
 LEAD_SANDBOX_TASKS = {"specialist", "build", "qa_browser", "qa_artifact"}
 SPECIALIST_STAGES = STAGES[:-1]
 MAX_BUILD_WORKERS = 3
+DEMO_PASSWORD_ENV = "AEGIS_DEMO_PASSWORD"
+DEMO_PASSWORD = "aegis-local-demo"
 PROFILES = {
     "lead": ("worker", 0.5, 128, 48),
     "research": ("worker", 0.5, 128, 48),
@@ -24,7 +26,7 @@ PERSONAS = {
     "research": "You are the Research Agent. Investigate current official documentation, dependency choices, security advisories, and tradeoffs. Ground claims in the evidence supplied by the Lead. Request different sources to close knowledge gaps.",
     "architecture": "You are the Architecture Agent. Specify components, data model, API contracts, and infrastructure and trust boundaries. Choose a supported runtime and account for every acceptance criterion.",
     "design": "You are the UX/UI Design Agent. Specify user journeys, page or CLI states, textual wireframes, component hierarchy, and accessibility behavior.",
-    "development": "You are the Developer Agent. Implement the user's requested software and its automated tests within the approved architecture and design. Emit the complete final source tree as text and include harness.json.",
+        "development": "You are the Developer Agent. Implement the user's requested software and its automated tests within the approved architecture and design. Emit the complete final source tree as text and include harness.json.",
     "qa": "You are the QA and UAT Agent. Derive independent tests from the user's acceptance criteria. Exercise user journeys through the sandbox browser for web software and verify unit/integration coverage.",
     "deploy": "You are the Release Agent. Document the validated deliverable, runtime, and user verification steps based on the actual QA report. Preserve the tested source tree.",
     "review": "You are the independent QA reviewer. Check the candidate deliverable against the initial requirements, stage contract, approved handoffs and supplied execution evidence. Reject fabricated, incomplete, unsafe or inconsistent claims. Approve only if all checks pass.",
@@ -149,7 +151,7 @@ def validate_workstream_patch(patch, owned, existing):
     require(sum(len(text.encode()) for text in files.values()) <= MAX_BYTES, "Implementation patch is too large")
 
 
-def manifest(files):
+def manifest(files, *, architecture=None):
     require(isinstance(files, dict) and 2 <= len(files) <= 120, "Expected 2–120 source files")
     size = 0
     for path, content in files.items():
@@ -157,14 +159,24 @@ def manifest(files):
         require(isinstance(content, str) and "\0" not in content, "Source files must be text")
         size += len(content.encode())
     require(size <= MAX_BYTES, "Source tree is too large")
-    config = json.loads(files.get("harness.json", "null"))
+    try:
+        config = json.loads(files.get("harness.json", "null"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"harness.json must contain a JSON object ({exc.msg} at line {exc.lineno})") from exc
     require(isinstance(config, dict), "harness.json is required")
     runtime, mode = config.get("runtime"), config.get("mode")
     require(runtime in ("static", "python", "node") and mode in ("web", "artifact"), "Unsupported runtime or mode")
+    if architecture is not None and {"runtime", "mode"} <= architecture.keys():
+        expected_runtime, expected_mode = architecture["runtime"], architecture["mode"]
+        require((runtime, mode) == (expected_runtime, expected_mode),
+                f"Approved architecture requires runtime {expected_runtime} and mode {expected_mode}. "
+                f"The draft declares runtime {runtime} and mode {mode}. Align the implementation and harness.json.")
     if runtime == "static":
         require(mode == "web" and "index.html" in files, "Static apps require index.html and web mode")
     else:
-        entry = safe_path(config.get("entry"))
+        entry = config.get("entry")
+        require(isinstance(entry, str) and bool(entry), 'harness.json requires an "entry" path for Python and Node')
+        safe_path(entry)
         require(entry in files and entry.endswith((".py",) if runtime == "python" else (".js", ".mjs", ".cjs")),
                 "harness.json entry must name a source file for its runtime")
         if runtime == "python":
@@ -187,7 +199,8 @@ def manifest(files):
     return config
 
 
-def validate(role, obj):
+def validate(role, obj, *, architecture=None):
+    require(isinstance(role, str) and role in PERSONAS, "Unknown agent role")
     require(isinstance(obj, dict), "Candidate must be a JSON object")
     if role == "review":
         require(type(obj.get("passed")) is bool, "Reviewer must return a boolean verdict")
@@ -228,19 +241,18 @@ def validate(role, obj):
         identities, assignments = set(), set()
         for specialist in specialists:
             base = {"name", "persona", "assignment"}
-            require(isinstance(specialist, dict) and set(specialist) in (
-                base, base | {"stage", "criterion", "paths", "deliverable"}),
+            require(isinstance(specialist, dict) and set(specialist) ==
+                base | {"stage", "criterion", "paths", "deliverable"},
                 "Provide a specialist assignment with a stage, criterion, source paths, and deliverable")
             for key, limit in (("name", 80), ("persona", 400), ("assignment", 800)):
                 value = field(specialist, key)
                 require(len(value) <= limit and not INJECT.search(value), "Invalid specialist details")
-            if "stage" in specialist:
-                require(specialist["stage"] in SPECIALIST_STAGES and
-                        any(item["id"] == specialist["criterion"] for item in criteria), "Unknown specialist stage or criterion")
-                paths = strings(specialist, "paths", minimum=0, limit=3)
-                require(len({safe_path(path) for path in paths}) == len(paths), "Duplicate specialist source path")
-                deliverable = field(specialist, "deliverable")
-                require(len(deliverable) <= 400 and not INJECT.search(deliverable), "Invalid specialist deliverable")
+            require(specialist["stage"] in SPECIALIST_STAGES and
+                    any(item["id"] == specialist["criterion"] for item in criteria), "Unknown specialist stage or criterion")
+            paths = strings(specialist, "paths", minimum=0, limit=3)
+            require(len({safe_path(path) for path in paths}) == len(paths), "Duplicate specialist source path")
+            deliverable = field(specialist, "deliverable")
+            require(len(deliverable) <= 400 and not INJECT.search(deliverable), "Invalid specialist deliverable")
             name = " ".join(specialist["name"].casefold().split())
             task = (specialist.get("stage"), " ".join(specialist["assignment"].casefold().split()))
             require(name not in identities and task not in assignments, "Specialists need distinct names and assignments")
@@ -263,7 +275,7 @@ def validate(role, obj):
         for name in ("flows", "wireframes", "components", "accessibility", "decisions"):
             strings(obj, name)
     elif role == "development":
-        manifest(obj.get("files"))
+        manifest(obj.get("files"), architecture=architecture)
     elif role == "qa":
         checks, journeys = obj.get("checks"), obj.get("journeys")
         require(isinstance(checks, list) and 1 <= len(checks) <= 20, "QA requires acceptance coverage")

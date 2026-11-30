@@ -38,3 +38,10 @@ class MeteredModelError(RuntimeError):
         super().__init__(message)
         self.usage = usage
         self.budget_reached = budget_reached
+
+
+class ProviderRateLimited(MeteredModelError):
+    def __init__(self, retry_after):
+        self.retry_after = retry_after
+        super().__init__(f"Provider rate limit (HTTP 429). Retry after {math.ceil(retry_after)} seconds.",
+                         Usage((0, 0), 0, "rate_limited"))

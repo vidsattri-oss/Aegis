@@ -8,6 +8,7 @@ import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from email.utils import formatdate
 from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
@@ -19,7 +20,7 @@ from aegis.azure_prices import azure_token_rates
 from aegis.contracts import PERSONAS
 from aegis.engine import BudgetPaused, Lead, model_for_role, with_model_pool
 from aegis.store import Store, now, uid
-from aegis.usage import MeteredModelError, Usage
+from aegis.usage import MeteredModelError, ProviderRateLimited, Usage
 
 
 ROUTER = {"kind": "compatible", "endpoint": "https://openrouter.ai/api/v1", "model": "fixture/model"}
@@ -64,6 +65,27 @@ class VendorUsageTest(unittest.TestCase):
         self.assertTrue(raised.exception.budget_reached)
         self.assertEqual(raised.exception.usage.price(provider), (0, "vendor_blocked"))
         connection.close.assert_called_once()
+
+    def test_provider_http_429_preserves_the_retry_delay(self):
+        provider = integrations.provider_settings(ROUTER)
+        connection = Mock()
+        response = connection.getresponse.return_value
+        response.status = 429
+        stamp = 1_700_000_000
+        headers = (
+            ({"Retry-After": "2", "retry-after-ms": "3500"}, 3.5),
+            ({"Retry-After": formatdate(stamp + 20, usegmt=True)}, 20),
+            ({"Retry-After": "invalid"}, 10),
+        )
+        with (patch.object(integrations.http.client, "HTTPSConnection", return_value=connection),
+              patch.object(integrations.time, "time", return_value=stamp)):
+            for values, delay in headers:
+                with self.subTest(headers=values):
+                    response.getheader.side_effect = values.get
+                    with self.assertRaisesRegex(ProviderRateLimited, "HTTP 429") as raised:
+                        integrations.complete(provider, "", "Plan", {}, 3)
+                    self.assertEqual(raised.exception.retry_after, delay)
+                    self.assertEqual(raised.exception.usage.price(provider), (0, "rate_limited"))
 
     def test_openrouter_charge_survives_an_unusable_model_response(self):
         settings = integrations.provider_settings(ROUTER | {"input_rate": 999, "output_rate": 999})
