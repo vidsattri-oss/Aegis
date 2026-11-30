@@ -242,7 +242,7 @@ background:#24342f;color:var(--text);box-shadow:0 8px 22px #0005}.toast[hidden],
 .log-event summary,.log-disclosure summary{cursor:pointer;padding:6px 8px}
 .log-event summary:hover,.log-disclosure summary:hover{background:#212837;border-radius:7px}
 .log-event summary:focus-visible,.log-disclosure summary:focus-visible{outline-offset:-2px}
-.event-title{display:inline-flex;justify-content:space-between;align-items:baseline;gap:5px;width:calc(100% - 14px);vertical-align:top}
+.event-title{display:inline-flex;flex-wrap:wrap;justify-content:space-between;align-items:baseline;gap:5px;width:calc(100% - 14px);vertical-align:top}
 .event-title strong{line-height:1.25}
 .event-title time{color:var(--faint);font-size:.66rem;flex:none;white-space:nowrap}
 .event-context,.event-excerpt{display:block;padding-left:12px;font-size:.72rem;overflow-wrap:anywhere}
@@ -257,6 +257,13 @@ background:#24342f;color:var(--text);box-shadow:0 8px 22px #0005}.toast[hidden],
 .attempt-card .org-card-text strong{font-size:.75rem}
 .agent-context{display:flex;align-items:center;gap:7px;margin:7px 0}
 .agent-context .portrait{width:32px;height:32px}.agent-context small{display:block}
+.agent-model{display:block;overflow-wrap:anywhere;color:var(--blue)}
+.org-card-text small.agent-model{white-space:normal;color:var(--blue)}
+.latest-activity{padding:12px;margin-bottom:10px;background:#1d2732;border:1px solid #43566b;border-radius:8px}
+.latest-heading{display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px}
+.latest-activity p{margin:6px 0;overflow-wrap:anywhere}
+.latest-activity time{display:block;color:var(--muted);font-size:.72rem}
+.latest-error{margin-top:10px;padding-top:9px;border-top:1px solid #755053;color:#f3b6b6}
 .older-events{justify-self:center;margin:2px}
 
 /* The conversation overlays the session and stays mounted during live refreshes. */

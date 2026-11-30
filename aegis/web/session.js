@@ -8,6 +8,13 @@ const attemptLabel = (count) => count + (count === 1 ? " attempt" : " attempts")
 const portrait = (role) => node("span", { class: "portrait", "data-role": role, "aria-hidden": "true" });
 const agentName = (agent) => agent.profile.persona_name || names[agent.role];
 const scopeKey = ({ role, stage, attempt }) => [role || "", stage || "", attempt || ""].join("/");
+const telemetryTime = (value) => value ? new Date(value).toLocaleString(undefined, {
+  year: "numeric", month: "short", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit",
+  timeZoneName: "short",
+}) : "—";
+const agentModel = (agent) => agent?.model || (state.session.provider.kind === "demo" ? "Demo fixture"
+  : agent?.status === "Running" ? "Awaiting model request" : "Model not recorded");
+const eventTime = (value) => node("time", { datetime: value, title: value }, telemetryTime(value));
 const eventNames = {
   container: "Container", tool_call: "Tool call", tool_result: "Tool result", execution_log: "Execution log",
   exception: "Exception", gate_passed: "Gate passed", gate_failed: "Gate failed", review_committed: "Review committed",
@@ -18,9 +25,15 @@ const eventNames = {
   implementation_reused: "Workstream patch reused", implementation_integrated: "Workstream patches integrated",
   implementation_fallback: "Development Team integration needs attention",
   github_base: "GitHub base", github_published: "GitHub branch published",
+  provider_backoff: "Waiting for provider", model_timeout: "Model request timed out", model_usage: "Model usage",
+  credential_scan: "Credential scan passed", review_evidence_conflict: "Review evidence conflict",
+  qa_execution_report: "QA execution evidence",
+  sandbox_sizing_defaults: "Sandbox defaults",
+  model_selected: "Lead model assignment",
 };
 const toolNames = {
   "model.chat": "Model", "docker.execute": "Docker", "research.fetch": "Research fetch",
+  "lead.choose_model": "Lead model selection",
   "osv.querybatch": "Dependency scan", "preview.start": "Preview", "lead.chat": "Lead Chat",
 };
 
@@ -89,12 +102,14 @@ function orgChart(session) {
     const running = attempts.filter((agent) => agent.status === "Running").length;
     const retries = attempts.filter((agent) => agent.status === "Retried" || agent.status === "Failed").length;
     const status = running ? "Running" : attempts.at(-1)?.status;
+    const latest = attempts.findLast((agent) => agent.status === "Running") || attempts.at(-1);
     const title = names[role];
     const term = { lead: "lead-agent", review: "reviewers" }[role];
     return scopeButton(title + ", " + attemptLabel(attempts.length), { role }, {
       ...(term && termHint(term)), class: "org-card", "data-role": role, "data-status": status || "Pending",
     }, portrait(role), node("span", { class: "org-card-text" }, node("strong", {}, title),
-      muted(attemptLabel(attempts.length) + (retries > 0 ? " · " + retries + " failed" : ""))),
+      muted(attemptLabel(attempts.length) + (retries > 0 ? " · " + retries + " failed" : "")),
+      latest && node("small", { class: "agent-model" }, "LLM · " + agentModel(latest))),
     node("span", { class: "org-indicator", "aria-hidden": "true", title: status || "Pending" }));
   };
   return node("section", { class: "map-section org-section", "aria-labelledby": "team-heading" },
@@ -155,6 +170,11 @@ function logInspector() {
     node("div", { class: "map-heading" }, node("div", { class: "term-label" },
       node("h2", { id: "log-heading", tabindex: "-1" }, "Telemetry"), termHelp("telemetry")),
       actions(button("Workflow ↑", jumpToMap, "quiet log-back"),
+        button("Latest ↓", () => {
+          const feed = $("#log-feed");
+          feed.scrollTop = 0;
+          feed.querySelector("summary")?.focus({ preventScroll: true });
+        }, "quiet"),
         button("Reset filter", () => selectScope({}), "quiet log-reset"))),
     node("div", { id: "log-scope", class: "log-scope", role: "status" }),
     node("div", { id: "log-context" }),
@@ -180,21 +200,41 @@ function logContext(session, telemetry) {
   const agents = matchingAgents(session, state.scope);
   const agent = attempt ? agents.find((item) => item.id === attempt) : null;
   const details = telemetry?.agent;
-  const attempts = (!attempt && (role || stage) ? agents : []).map((item) => scopeButton(
+  const latest = agent || agents.at(-1);
+  const activity = latest?.latest_event;
+  const activityText = activity?.kind === "provider_backoff"
+    ? "Waiting " + activity.wait_seconds + " seconds before the next provider request"
+    : activity?.kind === "tool_call" && activity.tool === "model.chat" ? "Model response requested"
+    : [eventNames[activity?.kind] || activity?.kind, toolNames[activity?.tool] || activity?.tool,
+      activity?.message || activity?.event].filter(Boolean).join(" · ");
+  const attempts = (!attempt && (role || stage) ? [...agents].reverse() : []).map((item) => scopeButton(
     agentName(item) + " · " + stageNames[item.stage] + " · attempt " + item.number,
     { role: item.role, stage: item.stage, attempt: item.id }, { class: "attempt-card", "data-role": item.role },
     portrait(item.role), node("span", { class: "org-card-text" }, node("strong", {}, agentName(item)),
-      muted(stageNames[item.stage] + " · attempt " + item.number)), badge(item.status)));
+      muted(stageNames[item.stage] + " · attempt " + item.number),
+      node("small", { class: "agent-model" }, "LLM · " + agentModel(item)),
+      muted(eventTime(item.started))), badge(item.status)));
   return [
+    latest && node("section", { class: "latest-activity", "aria-label": "Latest agent activity" },
+      node("div", { class: "latest-heading" }, node("strong", {}, attempt ? "Selected attempt" : "Latest attempt"),
+        badge(latest.status)),
+      muted(agentName(latest) + " · " + stageNames[latest.stage] + " · attempt " + latest.number),
+      node("p", { class: "agent-model" }, "LLM · " + agentModel(latest)),
+      node("p", {}, activityText || "Waiting for the first activity"),
+      eventTime(activity?.time || latest.started),
+      latest.error && node("div", { class: "latest-error" }, node("strong", {}, "Reason"),
+        node("p", {}, latest.error))),
     gate && disclosure("Stage handoff and QA", node("div", { class: "disclosure-body" },
       facts([["Gate", badge(gate.state)], ["Cycle time", duration(gate.started, gate.ended)],
         ["Git commit", gate.commit_sha ? code(gate.commit_sha.slice(0, 12)) : "—"]]),
       gate.artifact && node("pre", {}, val(gate.artifact)),
       gate.details && node("pre", {}, val(gate.details)))),
     agent && node("div", { class: "agent-context" }, portrait(agent.role), node("div", {},
-      node("strong", {}, agentName(agent)), muted(badge(agent.status), " ", agent.profile.cpu + " CPU / " + agent.profile.ram + " MiB"))),
+      node("strong", {}, agentName(agent)), muted("LLM · " + agentModel(agent)),
+      muted(badge(agent.status), " ", agent.profile.cpu + " CPU / " + agent.profile.ram + " MiB"))),
     details && disclosure("Persona, input and resource details", node("div", { class: "disclosure-body" },
-      facts([["Agent ID", code(details.id)], ["Spawned", timestamp(details.started)], ["Terminated", timestamp(details.ended)],
+      facts([["Agent ID", code(details.id)], ["LLM", agentModel(agent)], ["Spawned", telemetryTime(details.started)],
+        ["Terminated", telemetryTime(details.ended)],
         ["Provider tokens", number.format(details.input_tokens + details.output_tokens)], ["Image", details.profile.image],
         ["CPU / Memory / Processes", `${details.profile.cpu} / ${details.profile.ram} MiB / ${details.profile.pids}`],
         ["Role tools", details.profile.tools?.join(", ") || "—"],
@@ -212,8 +252,10 @@ function eventCard(session, event, telemetry) {
   const title = [eventNames[event.kind] || event.kind, toolNames[event.tool] || event.tool].filter(Boolean).join(" · ");
   const details = node("details", { class: "log-event", "data-event": event.id },
     node("summary", {}, node("span", { class: "event-title" }, node("strong", {}, title),
-      node("time", { datetime: event.time, title: timestamp(event.time) }, new Date(event.time).toLocaleTimeString())),
-    node("span", { class: "event-context" }, [names[event.role], stageNames[event.stage], event.model].filter(Boolean).join(" · ")),
+      eventTime(event.time)),
+    node("span", { class: "event-context" }, [names[event.role], stageNames[event.stage],
+      event.attempt_id && "Attempt " + session.agents.find((agent) => agent.id === event.attempt_id)?.number,
+      event.model].filter(Boolean).join(" · ")),
     event.excerpt && node("span", { class: "event-excerpt" }, event.excerpt)));
   const body = node("div", { class: "event-detail" });
   details.append(body);

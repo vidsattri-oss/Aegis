@@ -6,13 +6,14 @@ import os
 import re
 import socket
 import time
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 from urllib.parse import urljoin, urlsplit
 
 from .agent_cli import AGENT_CLIS, complete_with_cli
 from .config import environment
 from .contracts import INJECT, MAX_BYTES, require
-from .usage import MeteredModelError, Usage, usd_amount
+from .usage import MeteredModelError, ProviderRateLimited, Usage, usd_amount
 
 DEFAULT_HOSTS = (
     "developer.mozilla.org", "docs.python.org", "nodejs.org", "playwright.dev", "web.dev",
@@ -23,6 +24,22 @@ OSV = "https://api.osv.dev/v1/querybatch"
 NAME = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9_.-]{0,125}\Z", re.I)
 PYTHON_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]{0,125})==([0-9][A-Za-z0-9_.+!-]{0,79})\Z")
 VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,79}\Z")
+
+
+def rate_limit_delay(response):
+    delays = []
+    for header, scale in (("Retry-After", 1), ("retry-after-ms", 0.001), ("x-ms-retry-after-ms", 0.001)):
+        value = (response.getheader(header) or "").strip()
+        if re.fullmatch(r"[0-9]{1,12}", value):
+            delays.append(int(value) * scale)
+        elif header == "Retry-After" and value:
+            try:
+                date = parsedate_to_datetime(value)
+                if date.tzinfo is not None:
+                    delays.append(max(0, date.timestamp() - time.time()))
+            except (ValueError, OverflowError, OSError):
+                pass
+    return max(delays, default=10)
 
 
 def public_socket(address, timeout, source_address=None):
@@ -78,6 +95,8 @@ def request(url, *, payload=None, headers=None, timeout=30, limit=MAX_BYTES * 2,
                     and response.getheader("x-ms-budget-cause") == "budget_exceeded"):
                 raise MeteredModelError("Microsoft Foundry blocked the request at its vendor budget. Review the Foundry cost control before resuming.",
                                         Usage((0, 0), 0, "vendor_blocked"), budget_reached=True)
+            if response.status == 429:
+                raise ProviderRateLimited(rate_limit_delay(response))
             raise RuntimeError(f"{location.hostname} returned HTTP {response.status}")
         chunks = bytearray()
         while len(chunks) <= limit:
@@ -267,6 +286,14 @@ def complete(settings, key, persona, data, timeout):
     if not isinstance(content, str):
         raise MeteredModelError("Provider returned no text", tokens)
     cleaned = content.strip()
+    if settings["kind"] == "foundry" and any(
+        isinstance(name, str) and name.casefold().startswith("deepseek-")
+        for name in (settings["model"], obj.get("model"))
+    ):
+        # Foundry can end DeepSeek's reasoning with a bare closing tag.
+        _, marker, answer = cleaned.partition("</think>")
+        if marker and not cleaned.startswith(("{", "[", '"', "```")):
+            cleaned = answer.lstrip()
     if cleaned.startswith("```") and cleaned.endswith("```"):
         cleaned = cleaned.split("\n", 1)[-1][:-3].strip()
     return cleaned, tokens

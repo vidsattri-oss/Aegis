@@ -3,6 +3,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import threading
@@ -24,6 +25,11 @@ def github_url(value):
     name = name.removesuffix(".git")
     require(name and name not in (".", ".."), "Enter a GitHub repository name")
     return f"https://github.com/{owner}/{name}.git"
+
+
+def excluded_source_file(name):
+    name = Path(name).name.lower()
+    return name.endswith((".key", ".pem", ".p12")) or name in ("credentials.json", "secrets.json")
 
 
 class Repository:
@@ -66,16 +72,78 @@ class Repository:
 
     def import_github(self, project, url, branch):
         ref = self.github_ref(project)
+        remote = github_url(url)
         source = "HEAD"
         if branch:
             source = "refs/heads/" + branch
             require(len(branch) <= 200 and self.git(self.root, "check-ref-format", source, check=False).returncode == 0,
                     "Enter a valid GitHub branch name")
-        self.git(self.root, *GITHUB_OPTIONS, "fetch", "--no-tags", "--no-recurse-submodules", "--",
-                 github_url(url), f"{source}:{ref}")
+        else:
+            refs = self.git(self.root, *GITHUB_OPTIONS, "ls-remote", "--", remote).stdout.splitlines()
+            if not refs:
+                tree = self.git(self.root, "mktree", data="").stdout.strip()
+                commit = self.git(self.root, "commit-tree", tree, "-m", "Start an empty GitHub project").stdout.strip()
+                self.git(self.root, "update-ref", ref, commit, "0" * len(commit))
+                return
+            require(any(entry.endswith("\tHEAD") for entry in refs),
+                    "GitHub has no readable default branch. Enter an existing branch name or set the default branch on GitHub.")
+        self.git(self.root, *GITHUB_OPTIONS, "fetch", "--no-tags", "--no-recurse-submodules", "--", remote, f"{source}:{ref}")
 
     def github_head(self, project):
         return self.git(self.root, "rev-parse", "--verify", self.github_ref(project)).stdout.strip()
+
+    def import_folder(self, project, folder, redact):
+        source = self.folder_source(folder, redact)
+        if not source:
+            return
+        relative = self.project_path({"project_id": project})
+        target = self.root / relative
+        with self.lock:
+            target.parent.mkdir(parents=True)
+            try:
+                self.write_files(target, source)
+                self.commit(self.root, [relative], "project", project, "imported local source")
+            except Exception:
+                self.git(self.root, "reset", "--", relative, check=False)
+                shutil.rmtree(target.parent)
+                raise
+
+    def folder_source(self, folder, redact):
+        files = {}
+        remaining = MAX_BYTES
+        for directory, subdirectories, names, descriptor in os.fwalk(folder, follow_symlinks=False):
+            directory = Path(directory)
+            relative = directory.relative_to(folder)
+            subdirectories[:] = [] if len(relative.parts) >= 12 else [
+                name for name in sorted(subdirectories)
+                if not name.startswith(".") and name not in {"node_modules", "__pycache__", "venv"}
+                and directory / name != self.root.parent
+            ]
+            for name in sorted(names):
+                if len(files) == 120 or not remaining:
+                    return files
+                path = (relative / name).as_posix()
+                if excluded_source_file(name):
+                    continue
+                try:
+                    safe_path(path)
+                    info = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                    if not stat.S_ISREG(info.st_mode) or info.st_size > remaining:
+                        continue
+                    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=descriptor)
+                    with os.fdopen(fd, "rb") as stream:
+                        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                            continue
+                        data = stream.read(remaining + 1)
+                    if len(data) > remaining or b"\0" in data:
+                        continue
+                    content = data.decode("utf-8")
+                except (OSError, ValueError):
+                    continue
+                if redact(content) == content:
+                    files[path] = content
+                    remaining -= len(data)
+        return files
 
     def github_inventory(self, base):
         entries = {}
@@ -91,9 +159,7 @@ class Repository:
         source = {}
         total = 0
         for name, (mode, blob, size) in entries.items():
-            if mode not in ("100644", "100755") or name.lower().endswith((".key", ".pem", ".p12")):
-                continue
-            if Path(name).name.lower() in ("credentials.json", "secrets.json"):
+            if mode not in ("100644", "100755") or excluded_source_file(name):
                 continue
             if len(source) == 120 or total == MAX_BYTES:
                 break

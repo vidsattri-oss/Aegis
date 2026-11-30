@@ -17,7 +17,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from .config import environment
-from .contracts import MAX_BUILD_WORKERS, PROFILES, require
+from .contracts import DEMO_PASSWORD, DEMO_PASSWORD_ENV, MAX_BUILD_WORKERS, PROFILES, require
 from .preflight import CACHES
 from .role_tools import FRAME_LIMIT, ROLE_TOOLS
 
@@ -355,6 +355,8 @@ class Docker:
         if attributes["image"] == f"{IMAGE_PREFIX}-qa:local":
             cmd += ["--shm-size=256m"]
         if source is not None:
+            if role in {"build", "qa_browser", "qa_artifact", "release", "preview"}:
+                cmd += ["--env", f"{DEMO_PASSWORD_ENV}={DEMO_PASSWORD}"]
             mounts = [(source, "/input"), (checks, "/checks")]
             if caches:
                 mounts += [(environment(variable), destination) for variable, destination in CACHES.values()]

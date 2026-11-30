@@ -15,6 +15,7 @@ from aegis import demo
 from aegis.engine import Lead
 from aegis.integrations import provider_settings
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
+from aegis.usage import ProviderRateLimited
 
 
 class AutonomyTest(unittest.TestCase):
@@ -100,6 +101,47 @@ class AutonomyTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Provider disconnected"):
                 first.result(timeout=3)
             self.assertEqual(second.result(timeout=3), ("OK", (0, 0)))
+        self.assertEqual(lead.active_model_calls, 0)
+
+    def test_provider_rate_limit_delays_requests_for_the_same_endpoint(self):
+        calls = []
+        endpoint = "http://127.0.0.1:8181/v1"
+
+        def model(settings, key, persona, data, timeout):
+            calls.append((settings["endpoint"], time.monotonic()))
+            if len(calls) == 1:
+                raise ProviderRateLimited(0.5)
+            return "OK", (0, 0)
+
+        lead = self.lead(test_workspace.DockerFixture(), model=model)
+        settings = provider_settings({"kind": "local", "endpoint": endpoint, "model": "fixture"})
+        with self.assertRaises(ProviderRateLimited):
+            lead._call_model(None, settings, "", "", {}, time.monotonic() + 3)
+        retry_at = lead.provider_retry_at[endpoint]
+        alternate = {**settings, "model": "another-deployment"}
+        with self.assertRaises(ProviderRateLimited):
+            lead._call_model(None, alternate, "", "", {}, time.monotonic() + 0.05)
+        self.assertEqual(len(calls), 1)
+        separate = {**settings, "endpoint": "http://127.0.0.1:8282/v1"}
+        lead.call_model(None, separate, "", "", {}, time.monotonic() + 3)
+        self.assertEqual(lead.call_model(None, alternate, "", "", {}, time.monotonic() + 3)[0], "OK")
+        self.assertGreaterEqual(calls[-1][1], retry_at)
+
+    def test_transient_rate_limit_retries_inside_one_model_request(self):
+        calls = []
+
+        def model(settings, key, persona, data, timeout):
+            calls.append(time.monotonic())
+            if len(calls) < 5:
+                raise ProviderRateLimited(0.01)
+            return "OK", (0, 0)
+
+        lead = self.lead(test_workspace.DockerFixture(), model=model)
+        settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        self.assertEqual(lead.call_model(None, settings, "", "", {}, time.monotonic() + 20)[0], "OK")
+        self.assertEqual(len(calls), 5)
+        for index, minimum in enumerate((1, 2, 4, 8)):
+            self.assertGreaterEqual(calls[index + 1] - calls[index], minimum)
         self.assertEqual(lead.active_model_calls, 0)
 
     def test_autoresearch_rejects_fabricated_quotes_and_follows_the_remaining_gap(self):

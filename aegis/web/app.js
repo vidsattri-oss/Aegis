@@ -266,17 +266,48 @@ function formDialog(title, fields, submitText, submit, wide = false, saveDraft =
 }
 
 function newProject() {
+  const source = node("select", { name: "source" },
+    node("option", { value: "workspace" }, "Aegis workspace"),
+    node("option", { value: "local" }, "Local folder"),
+    node("option", { value: "github" }, "GitHub repository"));
+  const repository = node("input", { name: "github_url", type: "url", placeholder: "https://github.com/owner/repo",
+    maxlength: 240, disabled: true });
+  const branch = node("input", { name: "github_branch", placeholder: "Repository default branch", maxlength: 200, disabled: true });
+  const github = node("div", { class: "fields", hidden: true }, field("GitHub repository", repository),
+    field("GitHub branch (optional)", branch),
+    muted("Aegis reads relevant source from this repository using your configured model provider."));
+  const folderPath = node("small", { role: "status", hidden: true });
+  let folderSelection = null;
+  const local = node("div", { class: "fields", hidden: true },
+    actions(button("Choose or create folder…", (event) => perform(async () => {
+      const selected = await api("/api/projects/select-folder", {});
+      if (!selected.folder) return;
+      folderSelection = selected.selection;
+      folderPath.textContent = selected.folder;
+      folderPath.hidden = false;
+    }, event))), folderPath,
+    muted("Aegis imports editable files into the workspace. Sessions use the imported copy."));
+  source.addEventListener("change", () => {
+    local.hidden = source.value !== "local";
+    github.hidden = source.value !== "github";
+    repository.disabled = branch.disabled = github.hidden;
+    repository.required = !github.hidden;
+  });
   formDialog("New Project", [
     field("Project name", node("input", { name: "name", placeholder: "Customer portal", required: true, maxlength: 100 })),
     field("Description", node("textarea", { name: "description", rows: 3, maxlength: 1000 })),
-    field("GitHub repository (optional)", node("input",
-      { name: "github_url", type: "url", placeholder: "https://github.com/owner/repo", maxlength: 240 })),
-    field("GitHub branch (optional)", node("input",
-      { name: "github_branch", placeholder: "Repository default branch", maxlength: 200 })),
-    muted("Aegis reads relevant source from the selected repository using your configured model provider."),
-  ], "Create Project", async (data) => {
-    if (data.github_url.trim() && !(state.workspace.capabilities?.github_projects ?? state.workspace.capabilities?.github_racedays)) {
-      throw new Error("Restart the Workspace server to connect a GitHub repository.");
+    field("Project source", source), local, github,
+  ], "Create Project", async ({ name, description, source, github_url, github_branch }) => {
+    const data = { name, description };
+    if (source === "local") {
+      if (!folderSelection) throw new Error("Choose a local folder for this Project.");
+      data.folder_selection = folderSelection;
+    } else if (source === "github") {
+      if (!(state.workspace.capabilities?.github_projects ?? state.workspace.capabilities?.github_racedays)) {
+        throw new Error("Restart the Workspace server to connect a GitHub repository.");
+      }
+      if (!github_url.trim()) throw new Error("Enter a GitHub repository URL.");
+      Object.assign(data, { github_url, github_branch });
     }
     const project = await api("/api/projects", data);
     location.hash = projectURL(project.id);
@@ -701,12 +732,13 @@ function projectPage() {
   const provider = state.workspace.provider;
   const azurePrices = budget && ["foundry", "azure-gateway"].includes(provider.kind)
     && (provider.model || provider.deployments?.length);
-  return [heading(project.name, project.description, actions(!project.github_url &&
+  return [heading(project.name, project.description, actions(!project.github_url && !project.local_folder &&
     button("Start demo", () => startSession(project.id, true), "quiet", "demo"),
     button("+ New session", () => startSession(project.id), "primary"))),
     project.github_url && node("p", { class: "muted" }, "GitHub repository · ",
       node("a", { href: project.github_url, target: "_blank", rel: "noopener noreferrer" }, project.github_url.replace(/\.git$/, "")),
       project.github_branch && " · " + project.github_branch),
+    project.local_folder && node("p", { class: "muted" }, "Imported local folder · ", project.local_folder),
     state.engine && !state.engine.ready && node("p", { class: "notice" }, state.engine.detail),
     sectionHeading("Project overview", actions(budget && button("Model budget", () => editBudget(project, budget), "quiet"),
       azurePrices && button("Azure model rates", () => editAzureRates(provider), "quiet"))),
