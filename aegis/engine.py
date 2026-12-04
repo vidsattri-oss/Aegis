@@ -57,6 +57,28 @@ REVIEW_SCOPE = {
 }
 MODEL_TIMEOUT_COOLDOWN = 300
 QA_OUTPUT_LIMIT = 16_000
+CHAT_RETRY_REQUEST = re.compile(
+    r"^(?:(?:please|can you|could you)\s+)?(?:try again|retry(?:\s+(?:(?:this|the)\s+)?(?:session|build|run))?|"
+    r"resume(?:\s+this)?\s+session)(?:\s+now)?[.!?]*$", re.I)
+CHAT_INFORMATION_REQUEST = re.compile(
+    r"^(?:what|why|how|when|where|who|which|did|is|are|was|were|tell me|show me|give me|update me|explain)\b", re.I)
+CHAT_BUILD_REQUEST = re.compile(
+    r"^(?:(?:please|can you|could you|would you|help me(?: to)?|i need you to|i want you to)\s+)?"
+    r"(?:please\s+)?(?:let['’]s\s+)?(?:build|implement|develop|fix|add|change|modify|update|write code)\b", re.I)
+
+
+def chat_action(message):
+    """Recognize clear run/build commands typed into Lead Chat."""
+    text = " ".join(message.strip().split())
+    if CHAT_RETRY_REQUEST.fullmatch(text):
+        return "retry"
+    if CHAT_INFORMATION_REQUEST.match(text):
+        return None
+    if CHAT_BUILD_REQUEST.match(text):
+        return "build"
+    return None
+
+
 PLAN_URL = re.compile(r"""https?://[^\s<>"'`\\()*]+""", re.I)
 PLANNING_RULES = (
     "At Planning, describe expected behavior and how it could be verified. No product checkpoints have run at this gate. "
@@ -579,7 +601,7 @@ class Lead:
                 self.store.event(session_id, "cancelled", {"message": "Session cancelled while queued"})
                 self.store.update(session_id, state="cancelled", error=None)
 
-    def retry(self, session_id, *, role_models=None):
+    def retry(self, session_id, *, role_models=None, reply_to=None):
         with self.maintenance_lock, self.lock:
             session = self.get(session_id)
             if session["state"] == "blocked":
@@ -610,7 +632,7 @@ class Lead:
                 self.check_budget(session["project_id"], saved, require_price=False)
                 self.store.update(session_id, provider=saved)
             self.store.update(session_id, state="queued", cancellation=0, error=None)
-            self.store.message(session_id, "lead", "Session queued to resume from its last approved stage.")
+            self.store.message(session_id, "lead", "Session queued to resume from its last approved stage.", reply_to=reply_to)
             self.submit(session_id)
 
     def get(self, session_id):
@@ -2310,6 +2332,22 @@ class Lead:
         if handoff:
             self.store.event(sid, "operator_note", {"message": message.strip(), "stage": session["stage"]})
             self.store.message(sid, "lead", "Session note recorded for the next handoff or retry in this Session.", reply_to=question_id)
+        elif chat_action(message) == "retry" and session["state"] in ("failed", "cancelled", "budget_paused"):
+            self.retry(sid, reply_to=question_id)
+        elif chat_action(message) == "build" and session["state"] in ("failed", "cancelled", "completed", "blocked"):
+            prompt = ("Build a local deliverable for this Project using its current source.\n\n"
+                      f"Original session request:\n{session['prompt']}\n\n"
+                      f"Follow-up build request from the user:\n{message.strip()}\n\n"
+                      "Inspect the current Project, implement the requested change, and verify its normal workflows.")
+            try:
+                followup = self.launch(session["project_id"], prompt,
+                                       verify_build=bool(session.get("verify_build")))
+            except Exception as exc:
+                detail = self.store.redact(str(exc))
+                self.store.message(sid, "lead", f"Could not start a follow-up session: {detail}", reply_to=question_id)
+                return question_id
+            self.store.message(sid, "lead", f"Started follow-up session {followup[:8]}.", reply_to=question_id)
+            return {"message_id": question_id, "followup_session_id": followup}
         else:
             self.chats.submit(self.reply, sid, question_id, self.store.redact(message.strip()))
         return question_id

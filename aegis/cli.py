@@ -239,7 +239,8 @@ class LocalWorkspace:
         return self.lead.launch(project, prompt, sample=sample, verify_build=verify_build)
 
     def chat(self, session, message):
-        return self.lead.chat(session, message)
+        result = self.lead.chat(session, message)
+        return result["message_id"] if isinstance(result, dict) else result
 
     def chat_reply(self, session, message_id):
         return self.store.chat_reply(session, message_id)

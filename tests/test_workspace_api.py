@@ -185,6 +185,46 @@ class WorkspaceAPITest(unittest.TestCase):
         self.lead.chats.submit(lambda: None).result(timeout=5)
         self.assertIn("completed", self.remote.chat_reply(sid, question)["text"])
 
+    def test_lead_chat_routes_retry_and_explicit_build_requests_into_workflows(self):
+        project = self.remote.create("Chat actions")
+        self.lead.configure({"kind": "compatible", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        provider = self.lead.store.setting("provider")
+        sid = self.lead.store.session(project["id"], "Did you build the backend for this app?", provider,
+                                      verify_build=True)
+        self.lead.store.update(sid, state="failed", stage="lead")
+
+        with patch.object(self.lead.chats, "submit") as chat:
+            for message in ("Why did it fail?", "Update me on the status"):
+                status, _, body = self.post(f"/api/sessions/{sid}/messages", {"text": message})
+                self.assertEqual(status, 202)
+                self.assertNotIn("followup_session_id", json.loads(body))
+        self.assertEqual(chat.call_count, 2)
+        self.assertEqual(len(self.remote.sessions(project["id"])), 1)
+
+        with patch.object(self.lead, "submit") as submit:
+            status, _, body = self.post(f"/api/sessions/{sid}/messages", {"text": "Try again"})
+        self.assertEqual(status, 202)
+        retry = json.loads(body)
+        self.assertTrue(retry["queued"])
+        self.assertEqual(self.lead.get(sid)["state"], "queued")
+        self.assertEqual(self.remote.chat_reply(sid, retry["message_id"])["text"],
+                         "Session queued to resume from its last approved stage.")
+        submit.assert_called_once_with(sid)
+
+        self.lead.store.update(sid, state="failed")
+        with patch.object(self.lead, "submit") as submit:
+            status, _, body = self.post(f"/api/sessions/{sid}/messages", {"text": "Build it now"})
+        self.assertEqual(status, 202)
+        followup = json.loads(body)["followup_session_id"]
+        self.assertRegex(followup, r"^[0-9a-f]{16}$")
+        created = self.lead.get(followup)
+        self.assertEqual(created["state"], "queued")
+        self.assertTrue(created["verify_build"])
+        self.assertIn("Did you build the backend", created["prompt"])
+        self.assertIn("Build it now", created["prompt"])
+        self.assertIn(followup[:8], self.remote.chat_reply(sid, json.loads(body)["message_id"])["text"])
+        submit.assert_called_once_with(followup)
+
     def test_workspace_settings_and_queued_session_controls(self):
         project = self.remote.create("Controls")
         lead = self.lead

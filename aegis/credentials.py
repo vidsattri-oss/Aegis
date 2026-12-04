@@ -83,14 +83,19 @@ class ProviderCredentials:
         slot = self.slot(provider)
         with self.lock:
             remembered = self.store.setting("keyring-" + slot, False)
-            return {"has_key": bool(self.loaded.get(slot) or remembered), "credential_saved": remembered,
-                    "keyring_available": self.backend.available}
+            loaded = bool(self.loaded.get(slot))
+            available = self.backend.available
+            return {"has_key": bool(loaded or (remembered and available)), "credential_loaded": loaded,
+                    "credential_saved": remembered, "keyring_available": available}
 
     def get(self, provider):
         slot = self.slot(provider)
         with self.lock:
             key = self.loaded.get(slot)
             if not key and self.store.setting("keyring-" + slot, False):
+                if not self.backend.available:
+                    raise ValueError("The saved credential cannot be read because Linux Secret Service bindings are unavailable. "
+                                     "Enter it in Model Provider for this run, or install python3-gi and gir1.2-secret-1.")
                 key = self.backend.get(slot)
                 if not key:
                     self.store.set("keyring-" + slot, False)

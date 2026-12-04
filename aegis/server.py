@@ -347,7 +347,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.json(lead.save_build_draft(session_id, data.get("prompt")))
             elif action == "messages":
                 question = lead.chat(session_id, data.get("text"), handoff=data.get("handoff") is True)
-                self.json({"queued": True, "message_id": question}, 202)
+                result = question if isinstance(question, dict) else {"message_id": question}
+                self.json({"queued": True, **result}, 202)
             elif action == "cancel":
                 lead.cancel(session_id)
                 self.json({"cancelled": True}, 202)

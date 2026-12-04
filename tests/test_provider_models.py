@@ -258,3 +258,27 @@ class ProviderModelsTest(unittest.TestCase):
             self.assertFalse(restarted.status(provider)["has_key"])
             self.assertIsNone(restarted.get(provider))
             self.assertEqual(keyring.values, {})
+
+    def test_unavailable_keyring_explains_reentry_and_reports_saved_secret_as_unreadable(self):
+        class MissingKeyring:
+            available = False
+
+            def get(self, _):
+                raise AssertionError("Unavailable keyring must not be queried")
+
+        provider = provider_settings({"kind": "compatible", "endpoint": "https://model.example/v1", "model": "alias"})
+        with tempfile.TemporaryDirectory() as directory:
+            store = Store(directory)
+            credentials = ProviderCredentials(store, backend=MissingKeyring())
+            store.set("keyring-" + credentials.slot(provider), True)
+
+            status = credentials.status(provider)
+            self.assertTrue(status["credential_saved"])
+            self.assertFalse(status["has_key"])
+            self.assertFalse(status["credential_loaded"])
+            with self.assertRaisesRegex(ValueError, "Enter it in Model Provider for this run"):
+                credentials.get(provider)
+
+            credentials.update(provider, key="fixture-memory-only-key")
+            self.assertEqual(credentials.get(provider), "fixture-memory-only-key")
+            self.assertTrue(credentials.status(provider)["credential_loaded"])

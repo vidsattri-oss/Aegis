@@ -431,8 +431,13 @@ function syncLeadChat(session) {
       send.disabled = true;
       note.disabled = true;
       try {
-        await api("/api/sessions/" + session.id + "/messages", { text: message, handoff: event.submitter === note });
+        const result = await api("/api/sessions/" + session.id + "/messages",
+          { text: message, handoff: event.submitter === note });
         input.value = "";
+        if (result.followup_session_id) {
+          location.hash = sessionURL(session.project_id, result.followup_session_id);
+          return;
+        }
         await refresh(true);
       } catch (error) { notify(error.message); }
       finally { send.disabled = false; note.disabled = false; }

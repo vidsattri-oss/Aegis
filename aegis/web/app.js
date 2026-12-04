@@ -453,15 +453,29 @@ function settings() {
       || (type.value === "foundry" && normalized + "/openai/v1" === provider.endpoint));
     showPool(automatic && sameEndpoint ? provider.deployments || [] : [], automatic && sameEndpoint ? provider.role_models : {});
     const saved = sameEndpoint && provider.credential_saved;
-    const loaded = sameEndpoint && provider.has_key;
+    const loaded = sameEndpoint && (provider.credential_loaded ?? (provider.has_key && !saved));
     credential.placeholder = loaded ? "Leave blank to reuse the current credential" : "Enter a credential if required";
-    forgetLabel.hidden = !saved;
+    forgetLabel.hidden = !saved || !provider.keyring_available;
     clearLabel.hidden = !loaded;
     if (!saved) forget.checked = false;
     if (!loaded) clear.checked = false;
-    credentialStatus.hidden = !saved && provider.keyring_available;
-    credentialStatus.textContent = saved ? "A credential is saved in your system keyring."
-      : "Install Linux Secret Service bindings to remember credentials.";
+    credentialStatus.hidden = !saved && !loaded && provider.keyring_available;
+    if (provider.keyring_available) {
+      credentialStatus.textContent = saved ? "A credential is saved in your system keyring."
+        : "Credential is active in memory for this Aegis run.";
+    } else if (saved && loaded) {
+      credentialStatus.textContent = "Using the credential entered for this run. The older saved key cannot be read or removed here. " +
+        "Install python3-gi and gir1.2-secret-1 to use the saved key.";
+    } else if (saved) {
+      credentialStatus.hidden = false;
+      credentialStatus.textContent = "A saved credential exists, but Aegis cannot read it here. Enter it below for this run, " +
+        "or install python3-gi and gir1.2-secret-1.";
+    } else if (loaded) {
+      credentialStatus.textContent = "Credential is active in memory for this run; it clears when Aegis exits.";
+    } else {
+      credentialStatus.hidden = false;
+      credentialStatus.textContent = "Secret Service is unavailable. You can still enter a credential for this run; it won't persist after restart.";
+    }
     catalog.hidden = kind !== "azure-gateway";
     choicesLabel.hidden = modelStatus.hidden = true;
   };
