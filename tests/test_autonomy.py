@@ -185,6 +185,55 @@ class AutonomyTest(unittest.TestCase):
         rounds = lead.store.rows("SELECT payload FROM events WHERE kind='research_round' ORDER BY id")
         self.assertEqual([row["payload"]["remaining_criteria"] for row in rounds], [["AC1", "AC2"], ["AC2"], []])
 
+    def test_research_cites_bounded_project_files_when_assignment_restricts_sources(self):
+        def no_fetch(*_):
+            raise AssertionError("Project-only research must not fetch external sources")
+
+        lead = self.lead(test_workspace.DockerFixture(), fetch=no_fetch)
+        project = lead.create_project("Project source research")
+        sid = lead.store.session(project["id"], "Inspect the existing backend", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = execution_plan(execution_policy({}), None)
+        files = {"server.py": "ROUTES = ['/api/assets', '/api/vote']\n", "app.js": "fetch('/api/assets')\n",
+                 "README.md": "Run with python server.py\n"}
+        assignment = "Inspect server.py and app.js. Cite only verified project files."
+        data = lead.context(session, "research", {"lead": {"criteria": []}}, files, None, [], assignment=assignment)
+        source_id = "file://project/server.py"
+
+        def ask(_session, role, inputs, _agent, _until, _sample, instruction=None):
+            if "round" in inputs:
+                self.assertIn(source_id, [source["url"] for source in inputs["evidence"]])
+                self.assertIn("do not request external URLs", instruction)
+                return {"urls": [], "packages": [], "done": True}
+            return {"summary": "The backend exposes asset and vote routes.",
+                    "findings": ["server.py defines both API routes."], "sources": [source_id],
+                    "decisions": ["Use the existing route names."]}
+
+        deadline = time.monotonic() + 15
+        with patch.object(lead, "ask", side_effect=ask):
+            with lead.agent(session, "research", "research", 1, data, deadline) as agent:
+                result = lead.research(session, data, agent, deadline, False)
+
+        self.assertEqual(result["sources"], [source_id])
+        self.assertEqual(result["evidence"][0]["path"], "server.py")
+
+    def test_lead_prompt_compiles_concrete_specs_without_forcing_extreme_targets(self):
+        lead = self.lead(test_workspace.DockerFixture())
+        project = lead.create_project("Lead prompt fixture")
+        sid = lead.store.session(project["id"], "Improve the app's responsiveness", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = execution_plan(execution_policy({}), None)
+        data = {"request": session["prompt"], "stage": "lead", "approved": {}}
+
+        with lead.agent(session, "lead", "lead", 1, data, time.monotonic() + 15) as agent:
+            persona = agent["persona"]
+
+        self.assertIn("Compiled Spec of 3–5 bullets", persona)
+        self.assertIn("perceived latency or progressive disclosure", persona)
+        self.assertIn("Do not invent fixed 10× targets", persona)
+        self.assertIn("avoid checks that pass vacuously", persona)
+        self.assertIn("ablation as a separately scoped evaluation", persona)
+
     def test_second_qa_repair_resumes_from_its_checkpoint_with_the_same_test_plan(self):
         class Docker(test_workspace.DockerFixture):
             def __init__(self):

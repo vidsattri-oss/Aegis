@@ -12,7 +12,7 @@ from .contracts import MAX_BYTES, STAGES, manifest, require, strings, validate, 
 FRAME_LIMIT = MAX_BYTES * 6
 ROLE_TOOLS = {
     "lead": ("plan_matrix", "Index stage assignments and acceptance criteria from the draft plan."),
-    "research": ("source_index", "Index Lead-verified citations by source and check the citation set."),
+    "research": ("source_index", "Index Lead-verified web sources and project files, then check the citation set."),
     "architecture": ("runtime_matrix", "Compare the draft architecture with supported runtime and mode combinations."),
     "design": ("wireframe", "Render the draft wireframe as standalone, accessible HTML."),
     "development": ("source_check", "Check draft source syntax and report file size, imports, and identical files."),
@@ -83,7 +83,7 @@ def invoke(role, tool, arguments):
         sources = arguments.get("sources", [])
         require(isinstance(sources, list) and len(sources) <= 12, "Invalid brokered sources")
         indexed = [{"url": source["url"], "host": urlsplit(source["url"]).hostname,
-                    "characters": len(source["excerpt"])}
+                    "characters": len(source["excerpt"]), **({"path": source["path"]} if source.get("path") else {})}
                    for source in sources if isinstance(source, dict) and "url" in source and "excerpt" in source]
         citations = strings(draft, "sources", minimum=0) if "sources" in draft else []
         require(set(citations) <= {item["url"] for item in indexed}, "Citation lacks Lead-verified evidence")

@@ -12,6 +12,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
+from urllib.parse import quote
 
 from . import demo
 from .agent_cli import AGENT_CLIS
@@ -867,7 +868,7 @@ class Lead:
             result = report["report"]
             save("specialist", report["attempt"], result, f"{report['name']}: {result['summary']}")
 
-    def context(self, session, stage, approved, previous, failure, memory):
+    def context(self, session, stage, approved, previous, failure, memory, assignment=None):
         artifacts = {}
         for name, artifact in approved.items():
             if name == "development" and stage not in ("qa",):
@@ -883,6 +884,10 @@ class Lead:
                 "memory_contract": "If applying a retrieved item, add memoryApplied as [{id,evidence}]. "
                                    "Quote exact text in your deliverable that demonstrates the application.",
                 "retry_context": failure, "hive_memory": memory}
+        if assignment:
+            data["assignment"] = assignment
+        if stage == "research":
+            data["project_sources"] = self.project_file_sources(previous, assignment)
         if session.get("verify_build"):
             data["verification_scope"] = "build"
         if notes := self.operator_notes(session["id"]):
@@ -922,6 +927,32 @@ class Lead:
                                   "prior_failures": [item["failure"] for item in repair["history"][:-1]]}
         return data
 
+    def project_file_sources(self, files, assignment=None):
+        """Return a bounded, redacted evidence snapshot for Research when project files exist."""
+        if not isinstance(files, dict):
+            return []
+        assignment = assignment if isinstance(assignment, str) else ""
+        mentioned = [path for path in files if path in assignment]
+        preferred = sorted(files, key=lambda path: (
+            path.lower() not in ("readme.md", "harness.json"),
+            Path(path).suffix.lower() not in (".py", ".js", ".mjs", ".ts", ".tsx", ".html", ".css"),
+            path.lower(),
+        ))
+        paths = list(dict.fromkeys([*mentioned, *preferred]))[:10]
+        sources = []
+        for path in paths:
+            content = files[path]
+            if not isinstance(content, str):
+                continue
+            excerpt = self.store.redact(content[:4000])
+            if len(content) > 4000:
+                excerpt += "\n[excerpt truncated]"
+            if not excerpt.strip():
+                continue
+            sources.append({"url": "file://project/" + quote(path, safe="/"), "path": path,
+                            "excerpt": excerpt, "mode": "project_file"})
+        return sources
+
     def run_stage(self, session, tree, stage, approved, previous, sample, extensions):
         sid = session["id"]
         failure = None
@@ -950,11 +981,9 @@ class Lead:
             self.check(sid, until)
             self.check_budget(session["project_id"], session["provider"], require_price=False)
             self.store.gate(sid, stage, "running", ended=None, details={"attempt": number})
-            data = self.context(session, stage, approved, previous, failure, memory)
+            data = self.context(session, stage, approved, previous, failure, memory, assignment=assigned)
             if rejected_candidate is not None:
                 data["rejected_candidate"] = rejected_candidate
-            if assigned:
-                data["assignment"] = assigned
             if note := plan.get("crew_notes", {}).get(stage):
                 data["lead_guidance"] = note
             agent_id = uid()
@@ -1890,19 +1919,36 @@ class Lead:
         deep = session["execution"]["deep_research"] and not sample
         criteria = {item["id"]: item["description"] for item in data.get("approved", {}).get("lead", {}).get("criteria", [])}
         retained = {}
+        project_sources = data.pop("project_sources", [])
+        assignment = data.get("assignment", "")
+        project_only = bool(re.search(r"\bonly\b[\s\S]{0,60}\b(?:project|workspace|repository)\s+files?\b",
+                                      assignment, re.I)) if isinstance(assignment, str) else False
         if sample:
             sources = [{"url": demo.SOURCE, "excerpt": "Built-in demonstration reference.", "mode": "bundled"}]
         else:
-            sources = []
+            sources = project_sources if isinstance(project_sources, list) else []
+            if project_only:
+                require(any(isinstance(source, dict) and source.get("mode") == "project_file"
+                            and source.get("excerpt") for source in sources),
+                        "Research requires project files, but no project source files are available")
             advisories_seen = []
             visited = set()
             scanned = set()
             idle_rounds = 0
-            instruction = ('Propose the next high-value evidence to fetch. Return '
-                           '{"urls":["up to 3 precise official HTTPS documentation URLs"],'
-                           '"packages":[{"ecosystem":"npm or PyPI","name":"...","version":"..."}],'
-                           '"done":false}. Set done true once verified evidence is sufficient. '
-                           'Prefer a different source when prior attempts failed. Do not send query strings.')
+            if project_only:
+                instruction = ('Inspect the supplied verified project-file evidence. The assignment restricts citations to '
+                               'project files, so do not request external URLs or packages. Return '
+                               '{"urls":[],"packages":[],"done":true} after extracting the requested facts. '
+                               'Use the exact file://project/... identifiers when citing files in the final result. '
+                               'If a requested file is absent from the evidence, state the missing path instead of guessing.')
+            else:
+                instruction = ('Review the supplied project-file evidence for claims about this codebase. '
+                               'Propose the next high-value evidence to fetch for external technical claims. Return '
+                               '{"urls":["up to 3 precise official HTTPS documentation URLs"],'
+                               '"packages":[{"ecosystem":"npm or PyPI","name":"...","version":"..."}],'
+                               '"done":false}. Set done true once verified evidence is sufficient. Cite project files '
+                               'with their exact file://project/... identifiers. Prefer a different web source when '
+                               'prior attempts failed. Do not send query strings.')
             if deep:
                 instruction += (' Also return support as [{"criterion":"AC1","url":"previously fetched URL",'
                                 '"quote":"exact excerpt", "reason":"how it informs this criterion"}]. '
@@ -1925,7 +1971,7 @@ class Lead:
                 if deep and criteria and len(retained) == len(criteria):
                     urls = []
                 for url in urls[:3]:
-                    if len(visited) >= 12:
+                    if len(visited) >= 12 or len(sources) >= 12:
                         break
                     if not isinstance(url, str) or len(url) > 500 or "?" in url or url in visited:
                         continue
@@ -1961,7 +2007,7 @@ class Lead:
                                      "verified_sources": verified, "remaining_criteria": gaps}, agent["id"])
                     if (criteria and not gaps) or (verified and idle_rounds >= 2):
                         break
-            require(any("excerpt" in source for source in sources), "Research needs at least one verified official source")
+            require(any("excerpt" in source for source in sources), "Research needs at least one verified source")
             data = {**data, "evidence": sources, "advisories": advisories_seen}
             if deep:
                 data.update(retained=list(retained.values()), gaps={k: v for k, v in criteria.items() if k not in retained})
