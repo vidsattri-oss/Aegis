@@ -2,6 +2,7 @@
 import copy
 import hashlib
 import http.client
+import ipaddress
 import json
 import re
 import threading
@@ -12,7 +13,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 from . import demo
 from .agent_cli import AGENT_CLIS
@@ -1537,8 +1538,17 @@ class Lead:
                         "Apply independent review feedback to the included source when present. "
                         "Preserve valid implementation and return the complete corrected deliverable.")
         if role == "qa":
-            persona += ("\nSpecify the checks for the sandbox runner. The controller executes the submitted checks after "
-                        "you return the QA plan. Use documented demo accounts when planning local sign-in checks.")
+            persona += ("\nSpecify checks only with the controller's supported browser actions: goto, visible, text, click, fill, and title. "
+                        "A goto step must use a local path such as '/'; the runner starts the app and supplies its origin. "
+                        "Do not use absolute URLs, fetch, curl, waitFor, custom assertion actions, screenshots, or HAR capture. "
+                        "Express observable behavior with visible, text, or title steps, and map every approved criterion to checks. "
+                        "Use documented demo accounts when planning local sign-in checks.")
+            if isinstance(data.get("tool_feedback"), dict):
+                result = data["tool_feedback"].get("result", {})
+                error = result.get("error") if isinstance(result, dict) else None
+                if isinstance(error, str):
+                    persona += ("\nThe previous QA draft failed validation: " + error[:600] + ". Revise the supplied draft "
+                                "to use only supported actions and preserve criterion coverage.")
         if role == "deploy":
             persona += (f"\nInclude verified demo usernames and the public password in the Release instructions when available. "
                         f"Explain how to set {DEMO_PASSWORD_ENV} when running the downloaded build locally.")
@@ -2068,6 +2078,34 @@ class Lead:
         removals = set(remove)
         return {**draft, "files": {**{name: content for name, content in original.items() if name not in removals}, **files}}
 
+    @staticmethod
+    def normalize_qa_paths(candidate):
+        """Convert an absolute loopback goto URL into the local path expected by the runner."""
+        if not isinstance(candidate, dict) or not isinstance(candidate.get("journeys"), list):
+            return candidate
+        normalized = copy.deepcopy(candidate)
+        for journey in normalized["journeys"]:
+            if not isinstance(journey, dict) or not isinstance(journey.get("steps"), list):
+                continue
+            for step in journey["steps"]:
+                if not isinstance(step, dict) or step.get("action") != "goto" or not isinstance(step.get("path"), str):
+                    continue
+                try:
+                    parsed = urlsplit(step["path"])
+                    host = parsed.hostname
+                    loopback = host == "localhost" or (host is not None and ipaddress.ip_address(host).is_loopback)
+                except ValueError:
+                    continue
+                if (parsed.scheme in ("http", "https") and parsed.netloc and loopback
+                        and parsed.username is None and parsed.password is None):
+                    path = parsed.path or "/"
+                    if parsed.query:
+                        path += "?" + parsed.query
+                    if parsed.fragment:
+                        path += "#" + parsed.fragment
+                    step["path"] = path
+        return normalized
+
     def produce(self, session, stage, data, approved, agent, until, sample, *, integrated=None):
         name = ROLE_TOOLS[stage][0]
         arguments = {}
@@ -2087,6 +2125,19 @@ class Lead:
                 candidate = self.ask(session, stage, data, agent, until, sample)
                 tool = candidate.get("tool_call")
                 if tool is None:
+                    if stage == "qa":
+                        candidate = self.normalize_qa_paths(candidate)
+                        try:
+                            validate(stage, candidate)
+                        except ValueError as exc:
+                            if round_number >= 2:
+                                raise
+                            message = self.store.redact(str(exc))
+                            data = {**data, "tool_feedback": {"draft": self.store.redact(candidate),
+                                                                 "result": {"error": message}}}
+                            self.store.event(session["id"], "qa_plan_validation", {
+                                "attempt": round_number + 1, "message": message}, agent["id"])
+                            continue
                     break
                 require(round_number < 2 and isinstance(tool, dict) and tool.get("name") == name
                         and isinstance(tool.get("draft"), dict), "Invalid or exhausted role tool request")

@@ -62,7 +62,11 @@ CONTRACTS = {
     "architecture": '{"summary":"...", "runtime":"static|python|node","mode":"web|artifact", "components":["..."], "dataModel":"...", "api":"...", "boundaries":"...", "decisions":["..."]}',
     "design": '{"summary":"...", "flows":["..."], "wireframes":["..."], "components":["..."], "accessibility":["..."], "decisions":["..."]}',
     "development": '{"summary":"...", "files":{"harness.json":"literal file content","another/path":"literal file content"}}',
-    "qa": '{"summary":"...", "checks":[{"criterion":"AC1","evidence":"description of how it is verified"}], "journeys":[{"name":"...","steps":[{"action":"goto","path":"/"},{"action":"visible","selector":"h1"}]}]}',
+    "qa": ('Use only goto, visible, text, click, fill, and title actions. A goto path must be local and start with /; '
+           'the runner supplies the host and port. {"summary":"...", "checks":[{"criterion":"AC1",'
+           '"evidence":"description of how it is verified"}], "journeys":[{"name":"...","steps":'
+           '[{"action":"goto","path":"/"},{"action":"visible","selector":"h1"},'
+           '{"action":"text","selector":"h1","value":"..."}]}]}'),
     "deploy": '{"summary":"...", "instructions":["..."], "decisions":["..."]}',
     "review": '{"passed":true, "checks":["..."], "feedback":"..."}',
     "specialist": '{"summary":"...","findings":["..."],"recommendations":["..."]}',
@@ -313,7 +317,8 @@ def validate(role, obj, *, architecture=None):
                 if action == "goto":
                     path = field(step, "path")
                     require(path.startswith("/") and not path.startswith("//") and "\\" not in path
-                            and not any(ord(char) < 32 for char in path), "Browser paths must be local")
+                            and not any(ord(char) < 32 for char in path),
+                            "Browser paths must be local; use a path like '/' because the runner supplies the origin")
                 if action in {"visible", "text", "click", "fill"}:
                     field(step, "selector")
                 if action in {"text", "fill", "title"}:

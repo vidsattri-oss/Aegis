@@ -12,6 +12,7 @@ from zipfile import ZipFile
 
 import test_workspace
 from aegis import demo
+from aegis.contracts import validate
 from aegis.engine import ATTEMPTS, MAX_REPAIR_ROUNDS, Lead
 from aegis.integrations import provider_settings
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
@@ -233,6 +234,47 @@ class AutonomyTest(unittest.TestCase):
         self.assertIn("Do not invent fixed 10× targets", persona)
         self.assertIn("avoid checks that pass vacuously", persona)
         self.assertIn("ablation as a separately scoped evaluation", persona)
+
+    def test_qa_repairs_invalid_actions_and_keeps_navigation_local(self):
+        lead = self.lead(test_workspace.DockerFixture())
+        project = lead.create_project("QA path fixture")
+        sid = lead.store.session(project["id"], "Verify a local page", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = execution_plan(execution_policy({}), None)
+        criteria = [{"id": "AC1", "description": "The page title is shown"}]
+        data = {"request": session["prompt"], "stage": "qa", "approved": {"lead": {"criteria": criteria}}}
+        invalid = {"summary": "Initial QA plan", "checks": [{"criterion": "AC1", "evidence": "Read the title."}],
+                   "journeys": [{"name": "Load page", "steps": [
+                       {"action": "goto", "path": "http://127.0.0.1:8080/"},
+                       {"action": "textContains", "selector": "title", "value": "AI Asset Studio"},
+                   ]}]}
+        corrected = {"summary": "Supported QA plan", "checks": invalid["checks"],
+                     "journeys": [{"name": "Load page", "steps": [
+                         {"action": "goto", "path": "/"},
+                         {"action": "text", "selector": "title", "value": "AI Asset Studio"},
+                     ]}]}
+        calls = []
+
+        def ask(_session, _role, inputs, _agent, _until, _sample, instruction=None):
+            calls.append(inputs)
+            return invalid if len(calls) == 1 else corrected
+
+        with patch.object(lead, "ask", side_effect=ask):
+            with lead.agent(session, "qa", "qa", 1, data, time.monotonic() + 15) as agent:
+                self.assertIn("runner starts the app and supplies its origin", agent["persona"])
+                result, _ = lead.produce(session, "qa", data, {"lead": {"criteria": criteria}}, agent,
+                                         time.monotonic() + 15, False)
+
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Unsupported browser action", calls[1]["tool_feedback"]["result"]["error"])
+        self.assertEqual(result["journeys"][0]["steps"][0]["path"], "/")
+        self.assertEqual(invalid["journeys"][0]["steps"][0]["path"], "http://127.0.0.1:8080/")
+        external = {**corrected, "journeys": [{"name": "External", "steps": [
+            {"action": "goto", "path": "https://example.com/"},
+            {"action": "visible", "selector": "h1"},
+        ]}]}
+        with self.assertRaisesRegex(ValueError, "Browser paths must be local"):
+            validate("qa", lead.normalize_qa_paths(external))
 
     def test_second_qa_repair_resumes_from_its_checkpoint_with_the_same_test_plan(self):
         class Docker(test_workspace.DockerFixture):
