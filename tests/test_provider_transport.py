@@ -54,6 +54,7 @@ class ProviderTransportTest(unittest.TestCase):
         self.assertEqual(tokens, (12, 6))
         self.assertEqual(server.authorization, "Bearer test-credential")
         self.assertEqual(server.prompt["model"], "alpha")
+        self.assertNotIn("response_format", server.prompt)
         self.assertEqual(json.loads(server.prompt["messages"][1]["content"]), {"request": "Plan a session"})
         server.stop_reason = "length"
         with self.assertRaisesRegex(RuntimeError, "stopped with length"):

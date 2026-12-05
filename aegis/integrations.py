@@ -264,6 +264,8 @@ def complete(settings, key, persona, data, timeout):
             {"role": "system", "content": persona},
             {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
         ]}
+        if settings["kind"] == "foundry":
+            payload["response_format"] = {"type": "json_object"}
         openrouter = reports_charge(settings)
         response, _ = request(settings["endpoint"] + "/chat/completions", timeout=timeout, headers=headers, payload=payload)
         obj = json.loads(response)

@@ -97,8 +97,9 @@ class ProviderModelsTest(unittest.TestCase):
             with self.subTest(content=content):
                 response = {"model": "DeepSeek-V3.2-Speciale", "choices": [{"message": {"content": content}}],
                             "usage": {"prompt_tokens": 35, "completion_tokens": 59}}
-                with patch("aegis.integrations.request", return_value=(json.dumps(response).encode(), "application/json")):
+                with patch("aegis.integrations.request", return_value=(json.dumps(response).encode(), "application/json")) as request:
                     result, usage = complete(settings, "fixture-provider-secret", "Test", {}, 5)
+                self.assertEqual(request.call_args.kwargs["payload"]["response_format"], {"type": "json_object"})
                 self.assertEqual(result, expected)
                 self.assertEqual(usage, (35, 59))
 
