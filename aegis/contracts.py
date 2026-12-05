@@ -62,11 +62,16 @@ CONTRACTS = {
     "architecture": '{"summary":"...", "runtime":"static|python|node","mode":"web|artifact", "components":["..."], "dataModel":"...", "api":"...", "boundaries":"...", "decisions":["..."]}',
     "design": '{"summary":"...", "flows":["..."], "wireframes":["..."], "components":["..."], "accessibility":["..."], "decisions":["..."]}',
     "development": '{"summary":"...", "files":{"harness.json":"literal file content","another/path":"literal file content"}}',
-    "qa": ('Use only goto, visible, text, click, fill, and title actions. A goto path must be local and start with /; '
-           'the runner supplies the host and port. {"summary":"...", "checks":[{"criterion":"AC1",'
+    "qa": ('Use only goto, visible, text, click, fill, title, and fps actions. A goto may include '
+           'expect_content_type to assert a response media type. An fps action measures browser '
+           'requestAnimationFrame intervals on a visible selector and requires the stated minimum_fps threshold. '
+           'A goto path must be local and start with /; the runner supplies the host and port. '
+           '{"summary":"...", "checks":[{"criterion":"AC1",'
            '"evidence":"description of how it is verified"}], "journeys":[{"name":"...","steps":'
-           '[{"action":"goto","path":"/"},{"action":"visible","selector":"h1"},'
-           '{"action":"text","selector":"h1","value":"..."}]}]}'),
+           '[{"action":"goto","path":"/"},{"action":"goto","path":"/api/data",'
+           '"expect_content_type":"application/json"},{"action":"visible","selector":"h1"},'
+           '{"action":"text","selector":"h1","value":"..."},'
+           '{"action":"fps","selector":"canvas","minimum_fps":10}]}]}'),
     "deploy": '{"summary":"...", "instructions":["..."], "decisions":["..."]}',
     "review": '{"passed":true, "checks":["..."], "feedback":"..."}',
     "specialist": '{"summary":"...","findings":["..."],"recommendations":["..."]}',
@@ -303,7 +308,7 @@ def validate(role, obj, *, architecture=None):
             require(isinstance(check, dict), "Invalid acceptance check")
             field(check, "criterion")
             field(check, "evidence")
-        actions = {"goto", "visible", "text", "click", "fill", "title"}
+        actions = {"goto", "visible", "text", "click", "fill", "title", "fps"}
         for journey in journeys:
             require(isinstance(journey, dict), "Invalid browser journey")
             field(journey, "name")
@@ -319,11 +324,23 @@ def validate(role, obj, *, architecture=None):
                     require(path.startswith("/") and not path.startswith("//") and "\\" not in path
                             and not any(ord(char) < 32 for char in path),
                             "Browser paths must be local; use a path like '/' because the runner supplies the origin")
-                if action in {"visible", "text", "click", "fill"}:
+                    if "expect_content_type" in step:
+                        content_type = step["expect_content_type"]
+                        require(isinstance(content_type, str) and
+                                re.fullmatch(r"[a-z0-9!#$&^_.+-]+/[a-z0-9!#$&^_.+-]+", content_type, re.I),
+                                "Expected Content-Type must be a media type")
+                if action in {"visible", "text", "click", "fill", "fps"}:
                     field(step, "selector")
                 if action in {"text", "fill", "title"}:
                     field(step, "value")
-                assertions += action in {"visible", "text", "title"}
+                if action == "fps":
+                    minimum_fps = step.get("minimum_fps", 10)
+                    duration_ms = step.get("duration_ms", 1000)
+                    require(isinstance(minimum_fps, (int, float)) and not isinstance(minimum_fps, bool)
+                            and 0 < minimum_fps <= 240, "FPS checks need a minimum_fps between 0 and 240")
+                    require(type(duration_ms) is int and 100 <= duration_ms <= 5000,
+                            "FPS checks need a duration_ms between 100 and 5000")
+                assertions += action in {"visible", "text", "title", "fps"}
             require(assertions, "Each browser journey must assert behavior")
     elif role == "deploy":
         strings(obj, "instructions")

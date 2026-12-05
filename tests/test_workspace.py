@@ -607,6 +607,7 @@ class WorkspaceTest(unittest.TestCase):
             self.assertEqual(lead.ask_model(session, "development", {}, agent, until, False), public_fixture)
         release_data = lead.context(session, "deploy", {"development": public_fixture}, {}, None, [])
         self.assertEqual(release_data["approved"]["development"]["readme"], public_fixture["files"]["README.md"])
+        self.assertTrue(release_data["local_demo_auth"])
         for private in (f"password: {DEMO_PASSWORD}-other", f"token: {DEMO_PASSWORD}", f"bearer {DEMO_PASSWORD}"):
             self.assertNotIn(DEMO_PASSWORD, lead.store.redact(private))
         for literal in ('token = "crypto.randomUUID()"', 'password = "private-fixture-value"'):
@@ -824,12 +825,17 @@ class WorkspaceTest(unittest.TestCase):
                 value = {"summary": "Bounded advice", "findings": ["Check network limits"],
                          "recommendations": ["Keep the app on loopback"]}
             elif "independent QA reviewer" in persona:
-                if stage in ("development", "qa", "deploy"):
+                if stage in ("development", "qa"):
                     self.assertIn("explicitly permits the public fixture password " + DEMO_PASSWORD, persona)
                 if stage == "deploy":
                     self.assertIn("index.html", data["release_source"])
                     report = data["evidence"]["security_review"]
                     self.assertTrue(all(row["status"] == "fetched" for row in report["guidance"]))
+                    self.assertIn("The QA gate already passed", persona)
+                    self.assertEqual(data["verified_qa"]["state"], "passed")
+                    self.assertEqual(len(data["verified_qa"]["browser_journeys"]), 4)
+                    self.assertNotIn("retry_context", data)
+                    self.assertFalse(data["local_demo_auth"])
                 if stage == "architecture" and not rejected:
                     rejected = True
                     value = {"passed": False, "checks": ["API"], "feedback": "Clarify the isolation boundary."}
@@ -841,6 +847,11 @@ class WorkspaceTest(unittest.TestCase):
                 checked_source = True
                 value = {"tool_call": {"name": "source_check", "draft": demo.EXAMPLES["development"]}}
             else:
+                if stage == "deploy":
+                    self.assertFalse(data["local_demo_auth"])
+                    self.assertIn("Do not tell users to set it", persona)
+                    self.assertEqual(data["verified_qa"]["state"], "passed")
+                    self.assertIn("Accurately report all passed criteria", persona)
                 value = copy.deepcopy(demo.EXAMPLES[stage])
                 if stage == "lead":
                     self.assertNotIn("unrelated workspace note", repr(data))
@@ -1041,6 +1052,27 @@ class WorkspaceTest(unittest.TestCase):
         qa["journeys"][0]["steps"][0]["path"] = "//example.com"
         with self.assertRaises(ValueError):
             validate("qa", qa)
+        qa = copy.deepcopy(demo.EXAMPLES["qa"])
+        qa["journeys"][0]["steps"].append({"action": "fps", "selector": "canvas[data-rendered='true']",
+                                              "minimum_fps": 10, "duration_ms": 1000})
+        validate("qa", qa)
+        qa["journeys"][0]["steps"][0]["expect_content_type"] = "not-a-media-type"
+        with self.assertRaisesRegex(ValueError, "Expected Content-Type"):
+            validate("qa", qa)
+        qa["journeys"][0]["steps"][0].pop("expect_content_type")
+        qa["journeys"][0]["steps"][-1]["duration_ms"] = 6000
+        with self.assertRaisesRegex(ValueError, "duration_ms"):
+            validate("qa", qa)
         docker = Docker.args("test", "test", "qa_browser")
         for flag in ("--network=none", "--read-only", "--cap-drop=ALL", "--user=10001:10001", "--shm-size=256m"):
             self.assertIn(flag, docker)
+
+    def test_qa_matrix_counts_fps_and_response_header_assertions(self):
+        draft = {"summary": "Measure browser behavior", "checks": [{"criterion": "AC1", "evidence": "Verify the API."}],
+                 "journeys": [{"name": "Inspect API and page", "steps": [
+                     {"action": "goto", "path": "/api/data", "expect_content_type": "application/json"},
+                     {"action": "visible", "selector": "body"},
+                     {"action": "fps", "selector": "canvas"},
+                 ]}]}
+        result = invoke("qa", "test_matrix", {"draft": draft, "criteria": ["AC1"]})
+        self.assertEqual(result["journeys"][0]["assertions"], 3)

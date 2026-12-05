@@ -277,6 +277,84 @@ class AutonomyTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Browser paths must be local"):
             validate("qa", lead.normalize_qa_paths(external))
 
+    def test_qa_controller_adds_fps_measurement_for_explicit_performance_criteria(self):
+        draft = {"summary": "Check the leaderboard", "checks": [{"criterion": "AC4", "evidence": "Measure browser FPS."}],
+                 "journeys": [{"name": "Load board", "steps": [
+                     {"action": "goto", "path": "/"},
+                     {"action": "visible", "selector": "canvas#leaderboard"},
+                 ]}]}
+        criteria = [{"id": "AC4", "description": "The leaderboard maintains FPS >= 10 during initial draw."}]
+        normalized, injected = Lead.instrument_qa_fps(draft, criteria, {"index.html": ""})
+        self.assertEqual(draft["journeys"][0]["steps"], [
+            {"action": "goto", "path": "/"}, {"action": "visible", "selector": "canvas#leaderboard"},
+        ])
+        self.assertEqual(normalized["journeys"][0]["steps"][-1], {
+            "action": "fps", "selector": "canvas#leaderboard", "minimum_fps": 10.0,
+            "duration_ms": 1000, "criteria": ["AC4"],
+        })
+        self.assertEqual(injected, [{"criteria": ["AC4"], "selector": "canvas#leaderboard", "minimum_fps": 10.0}])
+        validate("qa", normalized)
+        again, extra = Lead.instrument_qa_fps(normalized, criteria, {"index.html": ""})
+        self.assertEqual(extra, [])
+        self.assertEqual(again["journeys"][0]["steps"].count(normalized["journeys"][0]["steps"][-1]), 1)
+
+    def test_qa_controller_leaves_non_fps_criteria_unchanged(self):
+        draft = copy.deepcopy(demo.EXAMPLES["qa"])
+        normalized, injected = Lead.instrument_qa_fps(
+            draft, [{"id": "AC1", "description": "The app returns HTTP 200."}], demo.FILES)
+        self.assertEqual(normalized, draft)
+        self.assertEqual(injected, [])
+
+    def test_qa_controller_asserts_required_json_content_type_and_updates_stale_evidence(self):
+        draft = {"summary": "Check the API", "checks": [{"criterion": "AC2", "evidence":
+                 "The browser actions do not expose response headers, so Content-Type remains unverified."}],
+                 "journeys": [{"name": "Load assets", "steps": [
+                     {"action": "goto", "path": "/api/assets"},
+                     {"action": "text", "selector": "body", "value": "asset"},
+                 ]}]}
+        criteria = [{"id": "AC2", "description":
+                     "GET /api/assets returns a JSON array with the correct Content-Type."}]
+        normalized, changes = Lead.instrument_qa_content_type(draft, criteria)
+        self.assertNotIn("expect_content_type", draft["journeys"][0]["steps"][0])
+        self.assertEqual(normalized["journeys"][0]["steps"][0]["expect_content_type"], "application/json")
+        self.assertIn("content_type", normalized["checks"][0]["evidence"])
+        self.assertEqual(changes, [{"criterion": "AC2", "path": "/api/assets", "content_type": "application/json"}])
+        validate("qa", normalized)
+
+    def test_qa_controller_instruments_vote_task_ranking_and_network_evidence(self):
+        draft = {"summary": "Check runtime outcomes", "checks": [
+            {"criterion": "AC3", "evidence": "The returned object is not captured."},
+            {"criterion": "AC6", "evidence": "The source does not expose shell or eval checks."},
+            {"criterion": "AC7", "evidence": "Ranking changes are not checked."},
+            {"criterion": "AC8", "evidence": "External requests are not captured."},
+        ], "journeys": [{"name": "Vote on Pioneer", "steps": [
+            {"action": "goto", "path": "/"},
+            {"action": "visible", "selector": ".rank-open[data-asset-id=\"pioneer\"]"},
+            {"action": "text", "selector": "#statusMessage", "value": "10 assets loaded."},
+            {"action": "click", "selector": ".rank-open[data-asset-id=\"pioneer\"]"},
+            {"action": "click", "selector": "#upvote"},
+            {"action": "text", "selector": "#assetScore", "value": "11"},
+        ]}]}
+        criteria = [
+            {"id": "AC3", "description": "POST /api/vote returns the updated asset object."},
+            {"id": "AC6", "description": "POST /api/task returns a result without shell execution or eval."},
+            {"id": "AC7", "description": "Observe updated leaderboard rankings without reload."},
+            {"id": "AC8", "description": "No external network dependencies are fetched at runtime."},
+        ]
+        files = {"server.py": "_FIXTURE = [('pioneer', 'Pioneer', 10), ('atlas', 'Atlas', 9), "
+                               "('cognix', 'Cognix', 12)]\n"}
+        normalized, changes = Lead.instrument_qa_observability(draft, criteria, files)
+        self.assertEqual(normalized["journeys"][0]["steps"][5], {
+            "action": "text", "selector": "#statusMessage",
+            "value": "Pioneer score 11, rank 2; kept the same rank.",
+        })
+        self.assertEqual(normalized["journeys"][0]["steps"][2]["value"], "10 assets loaded.")
+        self.assertTrue(all(any(marker in check["evidence"].casefold() for marker in
+                             ("browser api response", "same-page", "safety audit", "network audit"))
+                            for check in normalized["checks"]))
+        self.assertEqual({item["criterion"] for item in changes}, {"AC3", "AC6", "AC7", "AC8"})
+        validate("qa", normalized)
+
     def test_second_qa_repair_resumes_from_its_checkpoint_with_the_same_test_plan(self):
         class Docker(test_workspace.DockerFixture):
             def __init__(self):
@@ -668,5 +746,14 @@ class AutonomyTest(unittest.TestCase):
 
         gate = lead.store.row("SELECT state,details FROM gates WHERE session_id=? AND stage='qa'", (sid,))
         self.assertEqual(gate["state"], "passed")
-        self.assertEqual(gate["details"]["attempt"], 3)
+        self.assertEqual(gate["details"]["attempt"], 2)
         self.assertEqual(gate["details"]["review"]["observations"], report)
+
+    def test_qa_review_clips_long_exact_output_citations_to_the_observed_payload(self):
+        line = 'Browser API response: ' + ("x" * 280) + '{"score":11}'
+        verdict = {"passed": True, "observations": {"AC3": line}}
+        normalized = Lead.normalize_review_citations(verdict, line)
+        excerpt = normalized["observations"]["AC3"]
+        self.assertLessEqual(len(excerpt), 300)
+        self.assertEqual(excerpt, '{"score":11}')
+        self.assertIn(excerpt, line)

@@ -1,5 +1,6 @@
 import base64
 import http.client
+import inspect
 import io
 import json
 import os
@@ -73,8 +74,10 @@ class RuntimeTest(unittest.TestCase):
             port_socket.bind(("127.0.0.1", 0))
             port = port_socket.getsockname()[1]
         suite = [{"name": "Add a task", "steps": [
-            {"action": "goto", "path": "/"}, {"action": "title", "value": "Fieldwork"},
+            {"action": "goto", "path": "/", "expect_content_type": "text/html"},
+            {"action": "title", "value": "Fieldwork"},
             {"action": "visible", "selector": "h1"}, {"action": "text", "selector": "h1", "value": "Make a plan"},
+            {"action": "fps", "selector": "canvas[data-rendered='true']", "minimum_fps": 10, "duration_ms": 1000},
             {"action": "fill", "selector": "input", "value": "Pack"}, {"action": "click", "selector": "button"},
         ]}]
         checks = self.root / "journeys.json"
@@ -85,9 +88,13 @@ class RuntimeTest(unittest.TestCase):
         browser.new_context.return_value = context
         playwright.chromium.launch.return_value = browser
         browser.version = "134.0"
-        page.goto.return_value = SimpleNamespace(ok=True, status=200, url=f"http://127.0.0.1:{port}/")
+        page.goto.return_value = SimpleNamespace(ok=True, status=200, url=f"http://127.0.0.1:{port}/",
+                                                 headers={"content-type": "text/html; charset=utf-8"})
         page.title.return_value = "Fieldwork"
         locator.text_content.return_value = "Make a plan"
+        page.evaluate.return_value = {"method": "requestAnimationFrame interval sample", "frame_count": 59,
+                                      "elapsed_ms": 1000.2, "fps": 58.79, "median_frame_ms": 16.7,
+                                      "p95_frame_ms": 17.1, "max_frame_ms": 18.0}
         session = MagicMock()
         session.__enter__.return_value = playwright
         api = SimpleNamespace(expect=expect, sync_playwright=lambda: session)
@@ -100,16 +107,84 @@ class RuntimeTest(unittest.TestCase):
         launch.assert_called_once_with(config)
         page.goto.assert_called_once_with(origin + "/", wait_until="domcontentloaded", timeout=9000)
         expect.return_value.to_have_title.assert_called_once_with("Fieldwork")
-        expect.return_value.to_be_visible.assert_called_once()
+        self.assertEqual(expect.return_value.to_be_visible.call_count, 2)
         expect.return_value.to_contain_text.assert_called_once_with("Make a plan")
+        response_handler = next(call.args[1] for call in page.on.call_args_list if call.args[0] == "response")
+        self.assertTrue(inspect.isfunction(response_handler))
+        page.evaluate.assert_called_once_with(runtime.FPS_SAMPLE, 1000)
         locator.fill.assert_called_once_with("Pack")
         locator.click.assert_called_once()
         browser.close.assert_called_once()
         output = self.output.getvalue()
         self.assertIn('Chromium version: 134.0', output)
-        self.assertIn('Browser step passed: {"action": "goto", "path": "/", "http_status": 200}', output)
+        self.assertIn('Browser step passed: {"action": "goto", "path": "/", "http_status": 200, "content_type":', output)
+        self.assertIn('"content_type": "text/html; charset=utf-8"', output)
         self.assertIn('"text": "Make a plan"', output)
+        self.assertIn('"action": "fps"', output)
+        self.assertIn('"fps": 58.79', output)
+        self.assertIn('"minimum_fps": 10', output)
+        self.assertIn('Application safety audit: {"files_scanned": ["app.js", "index.html"], "shell_calls": [], "eval_calls": [], "passed": true}', output)
+        self.assertIn('Browser network audit: {"local_requests": [], "external_requests_blocked": 0, "external_fetches": 0}', output)
         self.assertIn('Browser diagnostics: {"uncaught_errors": 0, "console_errors": 0, "messages": []}', output)
+
+    def test_navigation_records_and_asserts_content_type(self):
+        response = SimpleNamespace(url="http://127.0.0.1:8080/api/assets", status=200,
+                                   headers={"content-type": "application/json; charset=utf-8"})
+        self.assertEqual(runtime.goto_observation(response, {"expect_content_type": "application/json"}), {
+            "path": "/api/assets", "http_status": 200, "content_type": "application/json; charset=utf-8",
+        })
+        response.headers = {"content-type": "text/plain"}
+        with self.assertRaisesRegex(RuntimeError, "Expected Content-Type application/json"):
+            runtime.goto_observation(response, {"expect_content_type": "application/json"})
+        self.assertIn('Browser step failed: {"action": "goto"', self.output.getvalue())
+
+    def test_api_response_summary_records_json_shape_and_safe_fields(self):
+        response = SimpleNamespace(url="http://127.0.0.1:8080/api/vote", status=200,
+                                   ok=True,
+                                   headers={"content-type": "application/json; charset=utf-8"},
+                                   request=SimpleNamespace(method="POST"),
+                                   body=lambda: b'{"id":"pioneer","name":"Pioneer","score":11,'
+                                                b'"metadata":{"kind":"Research assistant"}}')
+        self.assertEqual(runtime.api_response_observation(response), {
+            "method": "POST", "path": "/api/vote", "http_status": 200,
+            "content_type": "application/json; charset=utf-8", "json_type": "object",
+            "json_keys": ["id", "metadata", "name", "score"], "metadata_keys": ["kind"],
+            "id": "pioneer", "name": "Pioneer", "score": 11,
+        })
+
+    def test_network_policy_allows_only_local_requests(self):
+        local, external = [], []
+        allowed = Mock()
+        allowed.request = SimpleNamespace(url="http://127.0.0.1:8080/api/assets", method="GET")
+        runtime.restrict_network(allowed, local, external)
+        blocked = Mock()
+        blocked.request = SimpleNamespace(url="https://example.invalid/image.png", method="GET")
+        runtime.restrict_network(blocked, local, external)
+        self.assertEqual(local, [{"method": "GET", "path": "/api/assets"}])
+        self.assertEqual(external, ["example.invalid"])
+        allowed.continue_.assert_called_once()
+        blocked.abort.assert_called_once()
+
+    def test_application_safety_audit_reports_shell_and_eval_calls(self):
+        self.work.mkdir()
+        (self.work / "server.py").write_text("import os\nos.system('unsafe')\neval('1 + 1')\n", encoding="utf-8")
+        report = runtime.application_safety_audit()
+        self.assertFalse(report["passed"])
+        self.assertEqual([item["call"] for item in report["shell_calls"]], ["system"])
+        self.assertEqual([item["call"] for item in report["eval_calls"]], ["eval"])
+        self.assertIn('"passed": false', self.output.getvalue())
+
+    def test_fps_check_reports_failure_below_threshold(self):
+        page = Mock()
+        locator = Mock()
+        page.locator.return_value = locator
+        page.evaluate.return_value = {"method": "requestAnimationFrame interval sample", "frame_count": 8,
+                                     "elapsed_ms": 1000, "fps": 8.0, "median_frame_ms": 125,
+                                     "p95_frame_ms": 130, "max_frame_ms": 130}
+        step = {"selector": "canvas[data-rendered='true']", "minimum_fps": 10, "duration_ms": 1000}
+        with self.assertRaisesRegex(RuntimeError, "Measured FPS 8.0 is below the required 10"):
+            runtime.fps_observation(page, step, lambda _: Mock())
+        self.assertIn('Browser step failed: {"action": "fps"', self.output.getvalue())
 
     def test_relay_preserves_allowed_headers_and_bounds_response(self):
         request = {"method": "POST", "path": "/tasks", "headers": {"Content-Type": "text/plain"},

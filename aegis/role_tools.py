@@ -112,7 +112,9 @@ def invoke(role, tool, arguments):
                 "Test matrix must cover each approved criterion once")
         return {"criteria": actual, "checks": draft["checks"],
                 "journeys": [{"name": journey["name"], "steps": len(journey["steps"]),
-                              "assertions": sum(step["action"] in {"visible", "text", "title"} for step in journey["steps"])}
+                              "assertions": sum(step["action"] in {"visible", "text", "title", "fps"}
+                                                 or (step["action"] == "goto" and bool(step.get("expect_content_type")))
+                                                 for step in journey["steps"])}
                              for journey in draft["journeys"]]}
     if role == "deploy":
         return file_manifest(arguments.get("files"))
