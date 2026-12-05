@@ -13,7 +13,7 @@ from zipfile import ZipFile
 import test_workspace
 from aegis import demo
 from aegis.contracts import validate
-from aegis.engine import ATTEMPTS, MAX_REPAIR_ROUNDS, Lead
+from aegis.engine import ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead
 from aegis.integrations import provider_settings
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
@@ -128,21 +128,22 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(lead.call_model(None, alternate, "", "", {}, time.monotonic() + 3)[0], "OK")
         self.assertGreaterEqual(calls[-1][1], retry_at)
 
-    def test_transient_rate_limit_retries_inside_one_model_request(self):
-        calls = []
-
-        def model(settings, key, persona, data, timeout):
-            calls.append(time.monotonic())
-            if len(calls) < 5:
-                raise ProviderRateLimited(0.01)
-            return "OK", (0, 0)
-
-        lead = self.lead(test_workspace.DockerFixture(), model=model)
+    def test_rate_limit_retries_three_times_with_incremental_delays(self):
+        lead = self.lead(test_workspace.DockerFixture())
         settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
-        self.assertEqual(lead.call_model(None, settings, "", "", {}, time.monotonic() + 20)[0], "OK")
-        self.assertEqual(len(calls), 5)
-        for index, minimum in enumerate((1, 2, 4, 8)):
-            self.assertGreaterEqual(calls[index + 1] - calls[index], minimum)
+        project = lead.create_project("Rate limit retries")
+        sid = lead.store.session(project["id"], "Retry a rate limited call", settings)
+        self.assertEqual(PROVIDER_RATE_LIMIT_RETRY_DELAYS, (1, 3, 60))
+
+        with patch.object(lead, "_call_model", side_effect=[ProviderRateLimited(0.01) for _ in range(4)]) as call, \
+                patch.object(lead.store, "event", wraps=lead.store.event) as event:
+            with self.assertRaises(ProviderRateLimited):
+                lead.call_model(sid, settings, "", "", {}, time.monotonic() + 120)
+
+        self.assertEqual(call.call_count, 4)
+        backoffs = [item.args[2] for item in event.call_args_list if item.args[1] == "provider_backoff"]
+        self.assertEqual([item["retry"] for item in backoffs], [1, 2, 3])
+        self.assertEqual([item["wait_seconds"] for item in backoffs], [1, 3, 60])
         self.assertEqual(lead.active_model_calls, 0)
 
     def test_autoresearch_rejects_fabricated_quotes_and_follows_the_remaining_gap(self):

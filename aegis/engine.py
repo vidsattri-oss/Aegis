@@ -58,6 +58,7 @@ REVIEW_SCOPE = {
     "deploy": "Review the release instructions, verified build, and security findings against the approved evidence.",
 }
 MODEL_TIMEOUT_COOLDOWN = 300
+PROVIDER_RATE_LIMIT_RETRY_DELAYS = (1, 3, 60)
 QA_OUTPUT_LIMIT = 16_000
 CHAT_RETRY_REQUEST = re.compile(
     r"^(?:(?:please|can you|could you)\s+)?(?:try again|retry(?:\s+(?:(?:this|the)\s+)?(?:session|build|run))?|"
@@ -1830,7 +1831,9 @@ class Lead:
             except ProviderRateLimited as exc:
                 if radio:
                     raise
-                delay = max(exc.retry_after, min(30, 2 ** min(retry, 5)))
+                if retry >= len(PROVIDER_RATE_LIMIT_RETRY_DELAYS):
+                    raise
+                delay = max(exc.retry_after, PROVIDER_RATE_LIMIT_RETRY_DELAYS[retry])
                 if delay >= self.check(sid, until):
                     raise
                 with self.model_ready:
