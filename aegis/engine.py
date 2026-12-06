@@ -159,6 +159,31 @@ def planning_urls(value):
     return {url.rstrip(".,;!]") for url in PLAN_URL.findall(encode(value))}
 
 
+def omit_unapproved_planning_urls(value, references):
+    """Remove unsupplied URLs from planning text and mark those targets pending verification."""
+    allowed = planning_urls(references)
+    omitted = set()
+
+    def clean(item):
+        if isinstance(item, str):
+            def replace(match):
+                text = match.group()
+                url = text.rstrip(".,;!]")
+                if url in allowed:
+                    return text
+                omitted.add(url)
+                return "target pending verification" + text[len(url):]
+
+            return PLAN_URL.sub(replace, item)
+        if isinstance(item, list):
+            return [clean(value) for value in item]
+        if isinstance(item, dict):
+            return {key: clean(value) for key, value in item.items()}
+        return item
+
+    return clean(value), omitted
+
+
 def credential_rejection(candidate, raw, redact):
     message = ("Candidate appeared to contain a secret and was rejected. Regenerate without private credential values. "
                "Use the harness's public demo password for local fixture logins.")
@@ -2548,10 +2573,17 @@ class Lead:
                 self.store.event(session["id"], "sandbox_sizing_defaults",
                                  {"stage": stage, "message": "Unsupported sandbox sizing suggestions use configured defaults."},
                                  agent["id"])
+        if stage == "lead":
+            references = [data["request"], *data.get("operator_notes", []), data.get("repository", {}).get("url", "")]
+            candidate, omitted = omit_unapproved_planning_urls(candidate, references)
+            if omitted:
+                self.store.event(session["id"], "planning_urls_omitted", {
+                    "stage": "lead", "count": len(omitted),
+                    "message": "Unsupplied URLs were removed; affected targets are pending verification."},
+                    agent["id"])
         if stage != "development":
             validate(stage, candidate)
         if stage == "lead":
-            references = [data["request"], *data.get("operator_notes", []), data.get("repository", {}).get("url", "")]
             require(planning_urls(candidate) <= planning_urls(references),
                     "The draft contains a URL absent from the request, operator notes, and project repository. "
                     "Remove it and describe the missing target as pending verification if needed.")

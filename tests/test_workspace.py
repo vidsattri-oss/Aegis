@@ -772,7 +772,7 @@ class WorkspaceTest(unittest.TestCase):
         gate = lead.store.row("SELECT state,details FROM gates WHERE session_id=? AND stage='lead'", (sid,))
         self.assertEqual((gate["state"], gate["details"]["attempt"]), ("passed", 1))
 
-    def test_planning_retries_an_unsupplied_url_before_independent_review(self):
+    def test_planning_omits_an_unsupplied_url_before_independent_review(self):
         reference = "https://docs.example.test/requirements"
         unknown = "https://staging.example.test/"
         calls = []
@@ -782,14 +782,14 @@ class WorkspaceTest(unittest.TestCase):
             failure = data["retry_context"]
             if "independent QA reviewer" in persona:
                 calls.append("review")
-                self.assertIn("URL absent from the request", failure["message"])
+                self.assertIsNone(failure)
                 self.assertEqual(data["verified_evidence"]["execution"], "not run")
                 self.assertNotIn(unknown, json.dumps(data["candidate"]))
+                self.assertIn("target pending verification", json.dumps(data["candidate"]))
                 return json.dumps({"passed": True, "checks": ["Only supplied references"], "feedback": "Accepted."}), (2, 2)
             calls.append("lead")
             draft = copy.deepcopy(demo.EXAMPLES["lead"])
-            draft["stages"]["qa"] = (f"Use [{reference}]({reference}) as a reference."
-                                      if failure else f"Assess the application at {unknown}.")
+            draft["stages"]["qa"] = (f"Assess the application at {unknown}; use {reference} as an approved reference.")
             return json.dumps(draft), (2, 2)
 
         docker = DockerFixture()
@@ -803,9 +803,12 @@ class WorkspaceTest(unittest.TestCase):
 
         plan = lead.run_stage(session, tree, "lead", {}, {}, False, None)
 
-        self.assertEqual(calls, ["lead", "lead", "review"])
+        self.assertEqual(calls, ["lead", "review"])
         self.assertIn(reference, plan["stages"]["qa"])
+        self.assertIn("target pending verification", plan["stages"]["qa"])
         self.assertNotIn(unknown, json.dumps(plan))
+        self.assertIsNotNone(lead.store.row("SELECT id FROM events WHERE session_id=? AND kind='planning_urls_omitted'",
+                                            (sid,)))
         self.assertEqual(docker.executions, [])
 
     def test_live_contract_rejects_a_gate_before_starting_next_stage(self):

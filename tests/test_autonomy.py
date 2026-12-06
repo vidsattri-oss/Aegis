@@ -13,7 +13,8 @@ from zipfile import ZipFile
 import test_workspace
 from aegis import demo
 from aegis.contracts import validate
-from aegis.engine import ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead
+from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
+                          omit_unapproved_planning_urls, planning_urls)
 from aegis.integrations import provider_settings
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
@@ -23,6 +24,20 @@ class AutonomyTest(unittest.TestCase):
     def lead(self, docker, **kwargs):
         directory = Path(self.enterContext(TemporaryDirectory()))
         return self.enterContext(closing(Lead(directory, docker=docker, **kwargs)))
+
+    def test_planning_draft_omits_unsupplied_urls_and_marks_target_pending(self):
+        references = ["Request cites https://docs.example.test/guide"]
+        draft = {"stages": {
+            "research": "Use https://docs.example.test/guide.",
+            "qa": "Check http://localhost:8080/events.",
+        }}
+
+        cleaned, omitted = omit_unapproved_planning_urls(draft, references)
+
+        self.assertEqual(cleaned["stages"]["research"], "Use https://docs.example.test/guide.")
+        self.assertEqual(cleaned["stages"]["qa"], "Check target pending verification.")
+        self.assertEqual(omitted, {"http://localhost:8080/events"})
+        self.assertEqual(planning_urls(cleaned), planning_urls(references))
 
     def test_adaptive_limit_accounts_for_heavy_qa_previews_and_missing_measurements(self):
         policy = execution_policy({"adaptive_sessions": True, "sessions": 6})
