@@ -1425,6 +1425,19 @@ class Lead:
                                           {"stage": stage, "evidence": data["evidence"]}, until)
                 inputs["verified_evidence"] = planning_review_evidence(verified) if stage in PLANNING_STAGES else verified
                 draft = self.ask(session, "review", inputs, agent, until, sample)
+                try:
+                    validate("review", draft)
+                except ValueError as exc:
+                    correction = (
+                        "Your response did not match the review verdict schema: " + self.store.redact(str(exc)) + ". "
+                        "Reassess the same submission and return only a valid review object. Set passed to a JSON boolean, "
+                        "include checks as strings and feedback as a string, and preserve any supported findings. "
+                        "Required output: " + CONTRACTS["review"]
+                    )
+                    self.store.event(sid, "review_schema_correction", {
+                        "stage": stage, "message": "Requested one schema repair for the reviewer verdict."}, agent["id"])
+                    draft = self.ask(session, "review", {**inputs, "review_correction": correction}, agent, until, sample)
+                    validate("review", draft)
                 if contradicts_scan(draft):
                     correction = ("The controller's credential scan completed with zero matches on this source snapshot. "
                                   "Reassess this submission against the observed scan evidence. Preserve any independent "
@@ -1874,13 +1887,13 @@ class Lead:
         unresolved_timeouts = self.store.rows("""WITH failures AS (
                 SELECT json_extract(e.payload,'$.model') AS model, MAX(e.id) AS last_failure
                 FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
-                WHERE a.role=? AND e.kind='model_timeout'
+                WHERE e.kind='model_timeout'
                   AND json_extract(s.provider,'$.endpoint')=?
                 GROUP BY json_extract(e.payload,'$.model')
             ), successes AS (
                 SELECT json_extract(e.payload,'$.model') AS model, MAX(e.id) AS last_success
                 FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
-                WHERE a.role=? AND e.kind='tool_result' AND json_extract(e.payload,'$.tool')='model.chat'
+                WHERE e.kind='tool_result' AND json_extract(e.payload,'$.tool')='model.chat'
                   AND json_type(e.payload,'$.output')='text'
                   AND json_extract(s.provider,'$.endpoint')=?
                 GROUP BY json_extract(e.payload,'$.model')
@@ -1888,7 +1901,7 @@ class Lead:
             SELECT failure.model FROM failures failure
             LEFT JOIN successes success ON success.model=failure.model
             WHERE failure.last_failure>COALESCE(success.last_success,0)""",
-            (role, provider.get("endpoint"), role, provider.get("endpoint")))
+            (provider.get("endpoint"), provider.get("endpoint")))
         malformed_models.update(item["model"] for item in unresolved_timeouts if item["model"])
         with self.model_ready:
             now_mono = time.monotonic()
@@ -1965,7 +1978,7 @@ class Lead:
         settings = agent["model_settings"]
         persona = agent["persona"]
         if instruction:
-            persona += "\n\n" + instruction
+            persona = PERSONAS[role] + "\n\n" + GUARD + "\n\n" + instruction + agent["learning"] + agent["extension_instructions"]
         data = {**data, "agent_playbook": agent["playbook"]}
         self.store.event(sid, "tool_call", {"tool": "model.chat", "provider": settings["kind"],
                                            "model": settings.get("model"), "persona": persona, "input": data}, agent["id"])
@@ -2270,7 +2283,7 @@ class Lead:
             "For the final artifact, cite only exact identifiers in source_index.sources; each has an excerpt "
             "verified by the Lead. Do not cite repository metadata, MCP search results, or sources that returned "
             "an error. Planning rules about pending external targets do not prohibit citations to official "
-            "documentation discovered and fetched by the Lead."
+            "documentation discovered and fetched by the Lead.\n\nRequired output: " + CONTRACTS["research"]
         )
         result = self.ask(session, "research", {**data, "evidence": sources, "source_index": index},
                           agent, until, sample, instruction=citation_instruction)

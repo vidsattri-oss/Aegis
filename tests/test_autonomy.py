@@ -12,7 +12,7 @@ from zipfile import ZipFile
 
 import test_workspace
 from aegis import demo
-from aegis.contracts import validate
+from aegis.contracts import CONTRACTS, validate
 from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
                           omit_unapproved_planning_urls, planning_urls, research_discovery_budget)
 from aegis.integrations import provider_settings
@@ -198,6 +198,7 @@ class AutonomyTest(unittest.TestCase):
         def ask(session, role, data, agent, until, sample, instruction=None):
             if "round" not in data:
                 self.assertIn("source_index.sources", instruction)
+                self.assertIn("Required output: " + CONTRACTS["research"], instruction)
                 return {"summary": "Input and storage research", "findings": excerpts,
                         "decisions": ["Use transactions"],
                         "sources": list(final_citations)}

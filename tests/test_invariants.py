@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from test_workspace import DockerFixture
 
-from aegis.contracts import paths_conflict, safe_path, scoped_plan
+from aegis.contracts import CONTRACTS, paths_conflict, safe_path, scoped_plan
 from aegis.engine import Lead, VerificationBlocked
 from aegis.sandbox import ContainerCapacity
 from aegis.store import Store
@@ -212,3 +212,24 @@ class ReviewInvariants(unittest.TestCase):
                 else:
                     with self.assertRaisesRegex(ValueError, "approved criteria that cannot run"):
                         self.review("development", verdict)
+
+    def test_malformed_review_verdict_gets_one_schema_repair(self):
+        calls = []
+
+        def ask(_session, _role, inputs, _agent, _until, _sample):
+            calls.append(inputs)
+            if len(calls) == 1:
+                return {"final{": "passed", "checks": ["A reviewer check."], "feedback": "A finding."}
+            return {"passed": True, "checks": ["Schema repair preserved the review."], "feedback": "Accepted."}
+
+        with patch.object(self.lead, "ask", side_effect=ask):
+            result = self.lead.review_gate(self.session, self.tree, "architecture", 1,
+                                           {"stage": "architecture", "criteria": [],
+                                            "evidence": {"contract": "passed"}},
+                                           time.monotonic() + 10, True, None)
+
+        self.assertEqual(len(calls), 2)
+        correction = calls[1]["review_correction"]
+        self.assertIn("Reviewer must return a boolean verdict", correction)
+        self.assertIn(CONTRACTS["review"], correction)
+        self.assertTrue(result[0]["review"]["passed"])

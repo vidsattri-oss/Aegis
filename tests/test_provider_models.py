@@ -11,7 +11,7 @@ from unittest.mock import patch
 import test_workspace
 from aegis import demo
 from aegis.cli import main
-from aegis.contracts import CONTRACTS, PERSONAS
+from aegis.contracts import PERSONAS
 from aegis.credentials import ProviderCredentials
 from aegis.engine import Lead, ModelResponseTimeout, discover_models, with_model_pool
 from aegis.integrations import complete, list_provider_models, provider_settings
@@ -39,31 +39,6 @@ class KeyringFixture:
 
 
 class ProviderModelsTest(unittest.TestCase):
-    def test_additional_instruction_preserves_role_output_contract(self):
-        personas = []
-
-        def model(settings, key, persona, data, timeout):
-            personas.append(persona)
-            return '{"summary":"Verified research","findings":["A grounded finding."],"sources":[],"decisions":["Keep claims scoped."]}', (2, 2)
-
-        with tempfile.TemporaryDirectory() as directory, closing(Lead(
-            directory, docker=test_workspace.DockerFixture(), model=model, keyring=KeyringFixture()
-        )) as lead:
-            settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
-            project = lead.store.project("Research prompt", "")
-            sid = lead.store.session(project["id"], "Research official documentation.", settings)
-            session = lead.get(sid)
-            session["execution"] = lead.execution_settings()
-            data = {"stage": "research", "assignment": "Research official documentation.", "retry_context": None}
-            with lead.agent(session, "research", "research", 1, data, time.monotonic() + 10) as agent:
-                lead.ask_model(session, "research", data, agent, time.monotonic() + 10, False,
-                               instruction="Cite only the exact verified source identifiers.")
-
-        self.assertEqual(len(personas), 1)
-        self.assertIn("Required output: " + CONTRACTS["research"], personas[0])
-        self.assertIn("Cite only the exact verified source identifiers.", personas[0])
-        self.assertIn(PERSONAS["research"], personas[0])
-
     def test_foundry_discovery_lists_deployment_names_for_inference(self):
         next_page = DEPLOYMENTS + "&skipToken=next"
         first = {"value": [{"type": "ModelDeployment", "name": "team-reasoning", "modelName": "base-model"},
@@ -197,9 +172,10 @@ class ProviderModelsTest(unittest.TestCase):
         def model(settings, key, persona, data, timeout):
             calls.append((settings["model"], data))
             if data.get("task") == "choose_agent_model":
-                self.assertEqual(data["role"], "development")
-                candidates.append({item["id"] for item in data["available_models"]})
-                return json.dumps({"model": "large", "reason": "Fits this implementation assignment."}), (1, 1)
+                names = {item["id"] for item in data["available_models"]}
+                candidates.append(names)
+                selected = "large" if "large" in names else "medium"
+                return json.dumps({"model": selected, "reason": "Fits this implementation assignment."}), (1, 1)
             if timeout_large and settings["model"] == "large":
                 raise TimeoutError("Fixture deployment timed out")
             return '{"summary":"Fixture response"}', (2, 2)
@@ -231,8 +207,9 @@ class ProviderModelsTest(unittest.TestCase):
                 with lead.agent(session, "development", "development", 2, data, until) as agent:
                     lead.ask_model(session, "development", data, agent, until, False)
             lead.model_timeout_until.clear()
-            with lead.agent(session, "development", "development", 3, data, until) as agent:
-                lead.ask_model(session, "development", data, agent, until, False)
+            architecture_data = {"stage": "architecture", "assignment": "Design the system", "retry_context": None}
+            with lead.agent(session, "architecture", "architecture", 1, architecture_data, until) as agent:
+                lead.ask_model(session, "architecture", architecture_data, agent, until, False)
             self.assertEqual(candidates, [{"small", "medium", "large"}] * 2 + [{"small", "medium"}])
             self.assertTrue(all(alias in candidates[-1] for alias, _ in calls[-2:]))
             timeout_event = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_timeout'", (sid,))
