@@ -91,8 +91,14 @@ def invoke(role, tool, arguments):
     if role == "architecture":
         choices = {"static": ["web"], "python": ["web", "artifact"], "node": ["web", "artifact"]}
         if draft:
+            runtime = draft.get("runtime")
+            mode = draft.get("mode")
+            require(runtime in choices,
+                    f"Unsupported architecture runtime {runtime!r}; supported runtime_modes: {choices}")
+            require(mode in choices[runtime],
+                    f"Runtime cannot deliver the selected mode ({runtime!r} supports {choices[runtime]}; "
+                    f"supported runtime_modes: {choices})")
             validate(role, draft)
-            require(draft["mode"] in choices[draft["runtime"]], "Runtime cannot deliver the selected mode")
         return {"runtime_modes": choices, "web_binding": "127.0.0.1:8080",
                 "entry_required": ["python", "node"]}
     if role == "design":

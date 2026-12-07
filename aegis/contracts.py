@@ -108,6 +108,8 @@ def strings(obj, key, minimum=1, limit=30):
 
 def field(obj, key):
     value = obj.get(key)
+    if isinstance(value, (dict, list)):
+        raise ValueError(f"Missing or invalid {key} (must be a string, not a JSON {type(value).__name__})")
     require(isinstance(value, str) and 0 < len(value.strip()) <= 6000, f"Missing or invalid {key}")
     return value
 
@@ -289,6 +291,8 @@ def validate(role, obj, *, architecture=None):
     elif role == "architecture":
         require(obj.get("runtime") in ("static", "python", "node"), "Unsupported architecture runtime")
         require(obj.get("mode") in ("web", "artifact"), "Unsupported architecture mode")
+        require(obj["runtime"] != "static" or obj["mode"] == "web",
+                "Static runtime only supports web mode (use python or node for artifact mode)")
         for name in ("components", "decisions"):
             strings(obj, name)
         for name in ("dataModel", "api", "boundaries"):

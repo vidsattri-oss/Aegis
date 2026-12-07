@@ -16,6 +16,7 @@ from aegis.contracts import CONTRACTS, validate
 from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
                           omit_unapproved_planning_urls, planning_urls, research_discovery_budget)
 from aegis.integrations import provider_settings
+from aegis.role_tools import invoke
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
 
@@ -806,3 +807,57 @@ class AutonomyTest(unittest.TestCase):
         self.assertLessEqual(len(excerpt), 300)
         self.assertEqual(excerpt, '{"score":11}')
         self.assertIn(excerpt, line)
+
+    def test_architecture_repairs_runtime_mode_and_object_fields_with_tool_feedback(self):
+        with self.assertRaisesRegex(ValueError, "Static runtime only supports web mode"):
+            validate("architecture", {**demo.EXAMPLES["architecture"], "runtime": "static", "mode": "artifact"})
+        with self.assertRaisesRegex(ValueError, "must be a string, not a JSON dict"):
+            validate("architecture", {**demo.EXAMPLES["architecture"], "dataModel": {"items": []}})
+        with self.assertRaisesRegex(ValueError, "supported runtime_modes:"):
+            invoke("architecture", "runtime_matrix", {"draft": {"runtime": "static", "mode": "artifact"}})
+
+        lead = self.lead(test_workspace.DockerFixture())
+        project = lead.create_project("Architecture repair fixture")
+        sid = lead.store.session(project["id"], "Build a local service", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = execution_plan(execution_policy({}), None)
+        data = {"request": session["prompt"], "stage": "architecture", "approved": {"lead": demo.EXAMPLES["lead"]}}
+        wrong_tool = {"tool_call": {"name": "submit", "draft": {"runtime": "static", "mode": "web"}}}
+        invalid_mode = {**demo.EXAMPLES["architecture"], "runtime": "static", "mode": "artifact"}
+        invalid_fields = {**demo.EXAMPLES["architecture"], "runtime": "python", "mode": "web",
+                          "dataModel": {"telemetry": "object"}}
+        corrected = {**demo.EXAMPLES["architecture"], "runtime": "python", "mode": "web"}
+        calls = []
+
+        def ask(_session, _role, inputs, _agent, _until, _sample, instruction=None):
+            calls.append(inputs)
+            if len(calls) == 1:
+                return wrong_tool
+            if len(calls) == 2:
+                return invalid_mode
+            if len(calls) == 3:
+                return corrected
+            return invalid_fields
+
+        with patch.object(lead, "ask", side_effect=ask):
+            with lead.agent(session, "architecture", "architecture", 1, data, time.monotonic() + 15) as agent:
+                self.assertIn("Supported runtime and mode combinations", agent["persona"])
+                self.assertIn("plain strings", agent["persona"])
+                result, evidence = lead.produce(session, "architecture", data, {"lead": demo.EXAMPLES["lead"]},
+                                                agent, time.monotonic() + 15, False)
+
+        self.assertEqual(len(calls), 3)
+        self.assertIn("Use tool 'runtime_matrix'", calls[1]["tool_feedback"]["result"]["error"])
+        self.assertIn("Static runtime only supports web mode", calls[2]["tool_feedback"]["result"]["error"])
+        self.assertEqual(result["runtime"], "python")
+        self.assertEqual(evidence["runtime_modes"]["static"], ["web"])
+        event = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='stage_plan_validation'", (sid,))
+        self.assertEqual(event["payload"]["stage"], "architecture")
+
+        # Verify dict-field error feedback on an architecture draft too.
+        calls.clear()
+        with patch.object(lead, "ask", side_effect=[invalid_fields, corrected]):
+            with lead.agent(session, "architecture", "architecture", 2, data, time.monotonic() + 15) as agent:
+                repaired, _ = lead.produce(session, "architecture", data, {"lead": demo.EXAMPLES["lead"]},
+                                           agent, time.monotonic() + 15, False)
+        self.assertEqual(repaired["runtime"], "python")
