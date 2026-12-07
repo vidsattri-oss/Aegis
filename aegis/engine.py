@@ -1871,13 +1871,25 @@ class Lead:
             WHERE failed.last_failure>COALESCE(success.last_success,0)""",
             (role, provider.get("endpoint"), role, provider.get("endpoint"), role, provider.get("endpoint")))
         malformed_models = {item["model"] for item in format_failures if item["model"]}
-        recent_timeouts = self.store.rows("""SELECT DISTINCT json_extract(e.payload,'$.model') AS model
-            FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
-            WHERE a.role=? AND e.kind='model_timeout'
-              AND json_extract(s.provider,'$.endpoint')=?
-              AND julianday(e.time)>=julianday('now')-(?/86400.0)""",
-            (role, provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN))
-        malformed_models.update(item["model"] for item in recent_timeouts if item["model"])
+        unresolved_timeouts = self.store.rows("""WITH failures AS (
+                SELECT json_extract(e.payload,'$.model') AS model, MAX(e.id) AS last_failure
+                FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
+                WHERE a.role=? AND e.kind='model_timeout'
+                  AND json_extract(s.provider,'$.endpoint')=?
+                GROUP BY json_extract(e.payload,'$.model')
+            ), successes AS (
+                SELECT json_extract(e.payload,'$.model') AS model, MAX(e.id) AS last_success
+                FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
+                WHERE a.role=? AND e.kind='tool_result' AND json_extract(e.payload,'$.tool')='model.chat'
+                  AND json_type(e.payload,'$.output')='text'
+                  AND json_extract(s.provider,'$.endpoint')=?
+                GROUP BY json_extract(e.payload,'$.model')
+            )
+            SELECT failure.model FROM failures failure
+            LEFT JOIN successes success ON success.model=failure.model
+            WHERE failure.last_failure>COALESCE(success.last_success,0)""",
+            (role, provider.get("endpoint"), role, provider.get("endpoint")))
+        malformed_models.update(item["model"] for item in unresolved_timeouts if item["model"])
         with self.model_ready:
             now_mono = time.monotonic()
             healthy = [item for item in available if self.model_timeout_until.get(
@@ -1953,7 +1965,7 @@ class Lead:
         settings = agent["model_settings"]
         persona = agent["persona"]
         if instruction:
-            persona = PERSONAS[role] + "\n\n" + GUARD + "\n\n" + instruction + agent["learning"] + agent["extension_instructions"]
+            persona += "\n\n" + instruction
         data = {**data, "agent_playbook": agent["playbook"]}
         self.store.event(sid, "tool_call", {"tool": "model.chat", "provider": settings["kind"],
                                            "model": settings.get("model"), "persona": persona, "input": data}, agent["id"])

@@ -11,7 +11,7 @@ from unittest.mock import patch
 import test_workspace
 from aegis import demo
 from aegis.cli import main
-from aegis.contracts import PERSONAS
+from aegis.contracts import CONTRACTS, PERSONAS
 from aegis.credentials import ProviderCredentials
 from aegis.engine import Lead, ModelResponseTimeout, discover_models, with_model_pool
 from aegis.integrations import complete, list_provider_models, provider_settings
@@ -39,6 +39,31 @@ class KeyringFixture:
 
 
 class ProviderModelsTest(unittest.TestCase):
+    def test_additional_instruction_preserves_role_output_contract(self):
+        personas = []
+
+        def model(settings, key, persona, data, timeout):
+            personas.append(persona)
+            return '{"summary":"Verified research","findings":["A grounded finding."],"sources":[],"decisions":["Keep claims scoped."]}', (2, 2)
+
+        with tempfile.TemporaryDirectory() as directory, closing(Lead(
+            directory, docker=test_workspace.DockerFixture(), model=model, keyring=KeyringFixture()
+        )) as lead:
+            settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+            project = lead.store.project("Research prompt", "")
+            sid = lead.store.session(project["id"], "Research official documentation.", settings)
+            session = lead.get(sid)
+            session["execution"] = lead.execution_settings()
+            data = {"stage": "research", "assignment": "Research official documentation.", "retry_context": None}
+            with lead.agent(session, "research", "research", 1, data, time.monotonic() + 10) as agent:
+                lead.ask_model(session, "research", data, agent, time.monotonic() + 10, False,
+                               instruction="Cite only the exact verified source identifiers.")
+
+        self.assertEqual(len(personas), 1)
+        self.assertIn("Required output: " + CONTRACTS["research"], personas[0])
+        self.assertIn("Cite only the exact verified source identifiers.", personas[0])
+        self.assertIn(PERSONAS["research"], personas[0])
+
     def test_foundry_discovery_lists_deployment_names_for_inference(self):
         next_page = DEPLOYMENTS + "&skipToken=next"
         first = {"value": [{"type": "ModelDeployment", "name": "team-reasoning", "modelName": "base-model"},
