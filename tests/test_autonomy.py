@@ -14,7 +14,7 @@ import test_workspace
 from aegis import demo
 from aegis.contracts import validate
 from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
-                          omit_unapproved_planning_urls, planning_urls)
+                          omit_unapproved_planning_urls, planning_urls, research_discovery_budget)
 from aegis.integrations import provider_settings
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
@@ -38,6 +38,26 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(cleaned["stages"]["qa"], "Check target pending verification.")
         self.assertEqual(omitted, {"http://localhost:8080/events"})
         self.assertEqual(planning_urls(cleaned), planning_urls(references))
+
+    def test_research_discovery_budget_reserves_final_synthesis_time(self):
+        deadline = time.monotonic() + 360
+
+        discovery_deadline, minimum_round = research_discovery_budget(deadline, 360)
+
+        self.assertAlmostEqual(discovery_deadline, deadline - 90, delta=1)
+        self.assertIn(minimum_round, (59, 60))
+
+    def test_research_timeout_is_extended_by_default_and_honors_operator_override(self):
+        with patch("aegis.engine.environment", side_effect=lambda _name, default=None: default):
+            lead = self.lead(test_workspace.DockerFixture())
+        self.assertEqual(lead.timeout, 240)
+        self.assertEqual(lead.research_timeout, 360)
+
+        with patch("aegis.engine.environment", side_effect=lambda name, default=None:
+                   "300" if name == "AEGIS_STAGE_TIMEOUT" else default):
+            configured = self.lead(test_workspace.DockerFixture())
+        self.assertEqual(configured.timeout, 300)
+        self.assertEqual(configured.research_timeout, 300)
 
     def test_adaptive_limit_accounts_for_heavy_qa_previews_and_missing_measurements(self):
         policy = execution_policy({"adaptive_sessions": True, "sessions": 6})

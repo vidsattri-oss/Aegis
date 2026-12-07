@@ -159,6 +159,13 @@ def planning_urls(value):
     return {url.rstrip(".,;!]") for url in PLAN_URL.findall(encode(value))}
 
 
+def research_discovery_budget(until, timeout):
+    available = max(1, min(timeout, until - time.monotonic()))
+    reserve = min(120, max(1, int(available // 4)))
+    minimum_round = min(90, max(1, int(available // 6)))
+    return until - reserve, minimum_round
+
+
 def omit_unapproved_planning_urls(value, references):
     """Remove unsupplied URLs from planning text and mark those targets pending verification."""
     allowed = planning_urls(references)
@@ -297,7 +304,10 @@ class Lead:
         self.capacity_checked_at = 0
         self.closed = threading.Event()
         self.reconciled = False
-        self.timeout = max(30, min(900, int(environment("AEGIS_STAGE_TIMEOUT", "240"))))
+        configured_stage_timeout = environment("AEGIS_STAGE_TIMEOUT")
+        self.timeout = max(30, min(900, int(configured_stage_timeout or "240")))
+        self.research_timeout = (self.timeout if configured_stage_timeout is not None
+                                 else max(self.timeout, 360))
         self.dream_interval = max(10, int(environment("AEGIS_DREAM_INTERVAL", "300")))
         self.preview_lifetime = max(30, min(86400, int(environment("AEGIS_PREVIEW_SECONDS", "3600"))))
         self.workers = ThreadPoolExecutor(max_workers=MAX_SESSIONS, thread_name_prefix="factory")
@@ -1014,7 +1024,8 @@ class Lead:
                 if set(config) - {"runtime", "mode", "entry"} == {"description"}:
                     recovered_candidate = draft
         for number in range(1, ATTEMPTS + 1):
-            until = time.monotonic() + self.timeout
+            attempt_timeout = self.research_timeout if stage == "research" and not sample else self.timeout
+            until = time.monotonic() + attempt_timeout
             self.check(sid, until)
             self.check_budget(session["project_id"], session["provider"], require_price=False)
             self.store.gate(sid, stage, "running", ended=None, details={"attempt": number})
@@ -2045,6 +2056,8 @@ class Lead:
 
     def research(self, session, data, agent, until, sample):
         deep = session["execution"]["deep_research"] and not sample
+        discovery_until, minimum_round = (research_discovery_budget(until, self.research_timeout)
+                                          if not sample else (until, 0))
         criteria = {item["id"]: item["description"] for item in data.get("approved", {}).get("lead", {}).get("criteria", [])}
         retained = {}
         project_sources = data.pop("project_sources", [])
@@ -2083,11 +2096,22 @@ class Lead:
                                 'Use sources already fetched. Focus the next search on unresolved criteria and '
                                 'try a different source or angle when the last round added no support.')
             for round_number in range(1, 7 if deep else 4):
+                verified = any(isinstance(source, dict) and source.get("excerpt") for source in sources)
+                remaining_discovery = discovery_until - time.monotonic()
+                if (round_number > 1 and remaining_discovery <= 0) or (
+                        round_number > 1 and verified and remaining_discovery < minimum_round):
+                    if verified:
+                        self.store.event(session["id"], "research_budget_reserved", {
+                            "round": round_number, "verified_sources": sum(
+                                bool(isinstance(source, dict) and source.get("excerpt")) for source in sources),
+                            "message": "Stopped source discovery to leave time to synthesize verified evidence."},
+                            agent["id"])
+                    break
                 inputs = {**data, "round": round_number, "evidence": sources,
                           "advisories": advisories_seen, "allowed_hosts": self.research_hosts}
                 if deep:
                     inputs.update(retained=list(retained.values()), gaps={k: v for k, v in criteria.items() if k not in retained})
-                draft = self.ask(session, "research", inputs, agent, until, False, instruction=instruction)
+                draft = self.ask(session, "research", inputs, agent, discovery_until, False, instruction=instruction)
                 urls = draft.get("urls", [])
                 deps = draft.get("packages", [])
                 require(isinstance(urls, list) and isinstance(deps, list), "Invalid research tool request")
@@ -2103,10 +2127,14 @@ class Lead:
                         break
                     if not isinstance(url, str) or len(url) > 500 or "?" in url or url in visited:
                         continue
+                    remaining_discovery = min(discovery_until, until) - time.monotonic()
+                    self.check(session["id"], until)
+                    if remaining_discovery <= 0:
+                        break
                     visited.add(url)
                     self.store.event(session["id"], "tool_call", {"tool": "research.fetch", "url": url}, agent["id"])
                     try:
-                        answer = self.fetch(url, self.research_hosts, min(12, self.check(session["id"], until)),
+                        answer = self.fetch(url, self.research_hosts, min(12, remaining_discovery),
                                             data["request"])
                     except (OSError, ValueError, RuntimeError) as exc:
                         answer = {"url": url, "error": str(exc)}
@@ -2124,8 +2152,8 @@ class Lead:
                         if NAME.fullmatch(name) and VERSION.fullmatch(version) and (not deep or dependency not in scanned):
                             coordinates.append(dependency)
                             scanned.add(dependency)
-                if coordinates:
-                    advisories_seen.append(self.scan_dependencies(session, agent, coordinates, until))
+                if coordinates and discovery_until > time.monotonic():
+                    advisories_seen.append(self.scan_dependencies(session, agent, coordinates, discovery_until))
                 if deep:
                     verified = sum("excerpt" in source for source in sources)
                     gaps = [key for key in criteria if key not in retained]
