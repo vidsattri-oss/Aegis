@@ -1833,10 +1833,17 @@ class Lead:
         if provider.get("role_models", {}).get(role) or not provider.get("deployments"):
             return fallback
         available = [item for item in provider["deployments"] if item.get("chat") is not False]
+        format_failures = self.store.rows("""SELECT DISTINCT json_extract(e.payload,'$.model') AS model
+            FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
+            WHERE a.role=? AND e.kind='model_format_failure'
+            AND json_extract(s.provider,'$.endpoint')=?
+            AND julianday(e.time)>=julianday('now')-(?/86400.0)""",
+            (role, provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN))
+        malformed_models = {item["model"] for item in format_failures if item["model"]}
         with self.model_ready:
             now_mono = time.monotonic()
             healthy = [item for item in available if self.model_timeout_until.get(
-                (provider.get("endpoint"), item["id"]), 0) <= now_mono]
+                (provider.get("endpoint"), item["id"]), 0) <= now_mono and item["id"] not in malformed_models]
         excluded = bool(healthy) and len(healthy) < len(available)
         if excluded:
             available = healthy
@@ -1939,6 +1946,7 @@ class Lead:
             require(isinstance(result, dict), "Provider must return a single JSON object")
             check_candidate_credentials(result, self.store.redact, raw=raw)
         except json.JSONDecodeError as exc:
+            self.record_model_format_failure(session, role, agent, settings)
             message = ("Provider response must contain exactly one JSON object, with no additional content. "
                        f"{exc.msg} at line {exc.lineno}, column {exc.colno}.")
             self.store.event(sid, "tool_result", {**event, "error": message}, agent["id"])
@@ -1948,6 +1956,21 @@ class Lead:
             raise
         self.store.event(sid, "tool_result", {**event, "output": raw}, agent["id"])
         return result
+
+    def record_model_format_failure(self, session, role, agent, settings):
+        model = settings.get("model")
+        if not isinstance(model, str) or not model:
+            return
+        if not session["provider"].get("role_models", {}).get(role):
+            deployment = (settings.get("endpoint"), model)
+            with self.model_ready:
+                self.model_timeout_until[deployment] = max(
+                    self.model_timeout_until.get(deployment, 0), time.monotonic() + MODEL_TIMEOUT_COOLDOWN)
+                self.model_ready.notify_all()
+        self.store.event(session["id"], "model_format_failure", {
+            "model": model, "cooldown_seconds": MODEL_TIMEOUT_COOLDOWN,
+            "message": "Automatic selection skips this deployment for five minutes after malformed JSON."},
+            agent["id"])
 
     def call_model(self, sid, settings, key, persona, data, until, *, attempt=None, radio=False):
         retry = 0

@@ -212,6 +212,49 @@ class ProviderModelsTest(unittest.TestCase):
             timeout_event = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_timeout'", (sid,))
             self.assertEqual(timeout_event["payload"]["model"], "large")
 
+    def test_malformed_model_json_is_skipped_for_automatic_selection(self):
+        selector_candidates = []
+        model_calls = []
+        malformed = True
+
+        def model(settings, key, persona, data, timeout):
+            nonlocal malformed
+            model_calls.append((settings["model"], data.get("task")))
+            if data.get("task") == "choose_agent_model":
+                names = [item["id"] for item in data["available_models"]]
+                selector_candidates.append(names)
+                selected = "large" if "large" in names else names[0]
+                return json.dumps({"model": selected, "reason": "Best available fixture deployment."}), (1, 1)
+            if settings["model"] == "large" and malformed:
+                malformed = False
+                return '{"summary":"Fixture response"} extra text', (2, 1)
+            return '{"summary":"Fixture response"}', (2, 2)
+
+        with tempfile.TemporaryDirectory() as directory, closing(Lead(
+            directory, docker=test_workspace.DockerFixture(), model=model, keyring=KeyringFixture()
+        )) as lead:
+            base = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "small"})
+            provider = with_model_pool(base, [{"id": "small", "chat": True}, {"id": "large", "chat": True},
+                                             {"id": "medium", "chat": True}], {})
+            project = lead.store.project("Malformed model output", "")
+            sid = lead.store.session(project["id"], "Build a local app.", provider)
+            session = lead.get(sid)
+            session["execution"] = lead.execution_settings()
+            data = {"stage": "research", "assignment": "Research official implementation sources", "retry_context": None}
+            until = time.monotonic() + 10
+            with self.assertRaisesRegex(ValueError, "exactly one JSON object"):
+                with lead.agent(session, "research", "research", 1, data, until) as agent:
+                    lead.ask_model(session, "research", data, agent, until, False)
+            self.assertEqual(selector_candidates[0], ["small", "large", "medium"])
+            failure = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_format_failure'", (sid,))
+            self.assertEqual(failure["payload"]["model"], "large")
+            data["retry_context"] = {"message": "Return one valid JSON object."}
+            with lead.agent(session, "research", "research", 2, data, until) as agent:
+                result = lead.ask_model(session, "research", data, agent, until, False)
+            self.assertEqual(result, {"summary": "Fixture response"})
+            self.assertEqual(selector_candidates[1], ["small", "medium"])
+            self.assertEqual(model_calls[-1], ("small", None))
+
     def test_retry_can_assign_a_new_deployment_to_one_role(self):
         with tempfile.TemporaryDirectory() as directory, closing(Lead(
             directory, docker=test_workspace.DockerFixture(), keyring=KeyringFixture()
