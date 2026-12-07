@@ -1833,12 +1833,43 @@ class Lead:
         if provider.get("role_models", {}).get(role) or not provider.get("deployments"):
             return fallback
         available = [item for item in provider["deployments"] if item.get("chat") is not False]
-        format_failures = self.store.rows("""SELECT DISTINCT json_extract(e.payload,'$.model') AS model
-            FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
-            WHERE a.role=? AND e.kind='model_format_failure'
-            AND json_extract(s.provider,'$.endpoint')=?
-            AND julianday(e.time)>=julianday('now')-(?/86400.0)""",
-            (role, provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN))
+        format_failures = self.store.rows("""WITH failures AS (
+                SELECT json_extract(call.payload,'$.model') AS model, MAX(call.id) AS last_failure
+                FROM events call
+                JOIN attempts a ON a.id=call.attempt_id
+                JOIN sessions s ON s.id=a.session_id
+                WHERE a.role=? AND json_extract(s.provider,'$.endpoint')=?
+                  AND call.kind='tool_call' AND json_extract(call.payload,'$.tool')='model.chat'
+                  AND EXISTS (SELECT 1 FROM events invalid
+                      WHERE invalid.attempt_id=a.id AND invalid.kind='tool_result'
+                        AND json_extract(invalid.payload,'$.tool')='model.chat'
+                        AND json_extract(invalid.payload,'$.error') LIKE
+                            'Provider response must contain exactly one JSON object%')
+                GROUP BY json_extract(call.payload,'$.model')
+                UNION ALL
+                SELECT json_extract(failure.payload,'$.model') AS model, MAX(failure.id) AS last_failure
+                FROM events failure
+                JOIN attempts a ON a.id=failure.attempt_id
+                JOIN sessions s ON s.id=a.session_id
+                WHERE a.role=? AND json_extract(s.provider,'$.endpoint')=?
+                  AND failure.kind='model_format_failure'
+                GROUP BY json_extract(failure.payload,'$.model')
+            ), latest_failures AS (
+                SELECT model, MAX(last_failure) AS last_failure FROM failures GROUP BY model
+            ), successes AS (
+                SELECT json_extract(success.payload,'$.model') AS model, MAX(success.id) AS last_success
+                FROM events success
+                JOIN attempts a ON a.id=success.attempt_id
+                JOIN sessions s ON s.id=a.session_id
+                WHERE a.role=? AND json_extract(s.provider,'$.endpoint')=?
+                  AND success.kind='tool_result' AND json_extract(success.payload,'$.tool')='model.chat'
+                  AND json_type(success.payload,'$.output')='text'
+                GROUP BY json_extract(success.payload,'$.model')
+            )
+            SELECT failed.model FROM latest_failures failed
+            LEFT JOIN successes success ON success.model=failed.model
+            WHERE failed.last_failure>COALESCE(success.last_success,0)""",
+            (role, provider.get("endpoint"), role, provider.get("endpoint"), role, provider.get("endpoint")))
         malformed_models = {item["model"] for item in format_failures if item["model"]}
         with self.model_ready:
             now_mono = time.monotonic()
@@ -2095,8 +2126,33 @@ class Lead:
                 require(any(isinstance(source, dict) and source.get("mode") == "project_file"
                             and source.get("excerpt") for source in sources),
                         "Research requires project files, but no project source files are available")
+            else:
+                seen_sources = {source.get("url") for source in sources if isinstance(source, dict)}
+                prior_sources = self.store.rows("""SELECT e.payload FROM events e
+                    JOIN attempts a ON a.id=e.attempt_id
+                    WHERE e.session_id=? AND a.stage='research' AND e.kind='tool_result'
+                      AND json_extract(e.payload,'$.tool')='research.fetch'
+                      AND json_type(e.payload,'$.excerpt')='text'
+                    ORDER BY e.id DESC""", (session["id"],))
+                reused = 0
+                for row in prior_sources:
+                    prior = row["payload"]
+                    url = prior.get("url")
+                    location = urlsplit(url) if isinstance(url, str) else None
+                    if (not location or location.scheme != "https" or not location.hostname
+                            or location.hostname.lower() not in self.research_hosts
+                            or not isinstance(prior.get("excerpt"), str) or not prior["excerpt"].strip()
+                            or url in seen_sources or len(sources) >= 12):
+                        continue
+                    sources.append({key: value for key, value in prior.items() if key not in ("tool", "error")})
+                    seen_sources.add(url)
+                    reused += 1
+                if reused:
+                    self.store.event(session["id"], "research_sources_reused", {
+                        "count": reused, "message": "Reused Lead-verified sources from earlier Research attempts."},
+                        agent["id"])
             advisories_seen = []
-            visited = set()
+            visited = {source["url"] for source in sources if isinstance(source, dict) and "url" in source}
             scanned = set()
             idle_rounds = 0
             if project_only:
@@ -2191,17 +2247,31 @@ class Lead:
             if deep:
                 data.update(retained=list(retained.values()), gaps={k: v for k, v in criteria.items() if k not in retained})
         index = self.role_tool(session, agent, "source_index", {"sources": sources}, until)
-        result = self.ask(session, "research", {**data, "evidence": sources, "source_index": index}, agent, until, sample)
+        citation_instruction = (
+            "For the final artifact, cite only exact identifiers in source_index.sources; each has an excerpt "
+            "verified by the Lead. Do not cite repository metadata, MCP search results, or sources that returned "
+            "an error. Planning rules about pending external targets do not prohibit citations to official "
+            "documentation discovered and fetched by the Lead."
+        )
+        result = self.ask(session, "research", {**data, "evidence": sources, "source_index": index},
+                          agent, until, sample, instruction=citation_instruction)
         ran = {source["url"] for source in sources if "excerpt" in source}
         cited = result.get("sources")
-        require(isinstance(cited, list) and cited and all(isinstance(url, str) and url in ran for url in cited),
-                "Research must cite only sources verified by the Lead")
+        require(isinstance(cited, list) and cited, "Research must include at least one source identifier")
+        verified_citations = list(dict.fromkeys(url for url in cited if isinstance(url, str) and url in ran))
+        require(verified_citations, "Research must cite at least one source verified by the Lead")
+        if len(verified_citations) < len(cited):
+            self.store.event(session["id"], "research_citations_filtered", {
+                "removed_count": len(cited) - len(verified_citations),
+                "verified_count": len(verified_citations),
+                "message": "Removed citations without Lead-verified excerpts."}, agent["id"])
+        cited = verified_citations
         if deep:
             self.retain_research_support(result.pop("support", None), criteria, sources, retained)
             result["research_coverage"] = {"supported": list(retained.values()),
                                            "gaps": [key for key in criteria if key not in retained]}
             cited = list(dict.fromkeys([*cited, *(proof["url"] for proof in retained.values())]))
-            result["sources"] = cited
+        result["sources"] = cited
         result["evidence"] = [source for source in sources if source["url"] in cited]
         return result
 

@@ -186,6 +186,7 @@ class AutonomyTest(unittest.TestCase):
         excerpts = ["The app checks keyboard input in an event handler.", "SQLite writes should happen in a transaction."]
         quotes = dict(zip(urls, excerpts, strict=True))
         observed = []
+        final_citations = [urls[0], "https://docs.python.org/unverified"]
 
         def source(url, hosts, timeout, topic):
             return {"url": url, "excerpt": quotes[url]}
@@ -196,8 +197,10 @@ class AutonomyTest(unittest.TestCase):
 
         def ask(session, role, data, agent, until, sample, instruction=None):
             if "round" not in data:
+                self.assertIn("source_index.sources", instruction)
                 return {"summary": "Input and storage research", "findings": excerpts,
-                        "decisions": ["Use transactions"], "sources": [urls[0]]}
+                        "decisions": ["Use transactions"],
+                        "sources": list(final_citations)}
             observed.append(list(data["gaps"]))
             return {
                 1: {"urls": [urls[0]], "support": [proof("AC1", 0)]},
@@ -213,14 +216,24 @@ class AutonomyTest(unittest.TestCase):
         criteria = [{"id": "AC1", "description": "Keyboard use"}, {"id": "AC2", "description": "Durable state"}]
         data = {"request": session["prompt"], "approved": {"lead": {"criteria": criteria}}}
         deadline = time.monotonic() + 15
+        with lead.agent(session, "research", "research", 0, {"stage": "research"}, deadline) as prior_agent:
+            lead.store.event(sid, "tool_result", {"tool": "research.fetch", "url": urls[0],
+                                                   "excerpt": excerpts[0]}, prior_agent["id"])
         with patch.object(lead, "ask", side_effect=ask):
             with lead.agent(session, "research", "research", 1, data, deadline) as agent:
                 result = lead.research(session, data, agent, deadline, False)
-        self.assertEqual(observed, [["AC1", "AC2"], ["AC1", "AC2"], ["AC2"]])
+        self.assertEqual(observed, [["AC1", "AC2"], ["AC2"], ["AC2"]])
         self.assertEqual(result["research_coverage"], {"supported": [proof("AC1", 0), proof("AC2", 1)], "gaps": []})
         self.assertEqual(result["sources"], urls)
+        self.assertTrue(any(event["payload"].get("removed_count") == 1
+                            for event in lead.store.rows("SELECT payload FROM events WHERE kind='research_citations_filtered'")))
         rounds = lead.store.rows("SELECT payload FROM events WHERE kind='research_round' ORDER BY id")
-        self.assertEqual([row["payload"]["remaining_criteria"] for row in rounds], [["AC1", "AC2"], ["AC2"], []])
+        self.assertEqual([row["payload"]["remaining_criteria"] for row in rounds], [["AC2"], ["AC2"], []])
+        final_citations[:] = ["https://docs.python.org/unverified"]
+        with self.assertRaisesRegex(ValueError, "cite at least one source verified by the Lead"):
+            with patch.object(lead, "ask", side_effect=ask):
+                with lead.agent(session, "research", "research", 2, data, deadline) as agent:
+                    lead.research(session, data, agent, deadline, False)
 
     def test_research_cites_bounded_project_files_when_assignment_restricts_sources(self):
         def no_fetch(*_):

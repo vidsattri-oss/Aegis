@@ -248,6 +248,8 @@ class ProviderModelsTest(unittest.TestCase):
             self.assertEqual(selector_candidates[0], ["small", "large", "medium"])
             failure = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_format_failure'", (sid,))
             self.assertEqual(failure["payload"]["model"], "large")
+            lead.store.write("DELETE FROM events WHERE session_id=? AND kind='model_format_failure'", (sid,))
+            lead.model_timeout_until.clear()
             data["retry_context"] = {"message": "Return one valid JSON object."}
             with lead.agent(session, "research", "research", 2, data, until) as agent:
                 result = lead.ask_model(session, "research", data, agent, until, False)
