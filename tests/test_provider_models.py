@@ -205,6 +205,7 @@ class ProviderModelsTest(unittest.TestCase):
             with self.assertRaises(ModelResponseTimeout):
                 with lead.agent(session, "development", "development", 2, data, until) as agent:
                     lead.ask_model(session, "development", data, agent, until, False)
+            lead.model_timeout_until.clear()
             with lead.agent(session, "development", "development", 3, data, until) as agent:
                 lead.ask_model(session, "development", data, agent, until, False)
             self.assertEqual(candidates, [{"small", "medium", "large"}] * 2 + [{"small", "medium"}])

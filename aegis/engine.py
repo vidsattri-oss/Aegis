@@ -1871,6 +1871,13 @@ class Lead:
             WHERE failed.last_failure>COALESCE(success.last_success,0)""",
             (role, provider.get("endpoint"), role, provider.get("endpoint"), role, provider.get("endpoint")))
         malformed_models = {item["model"] for item in format_failures if item["model"]}
+        recent_timeouts = self.store.rows("""SELECT DISTINCT json_extract(e.payload,'$.model') AS model
+            FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
+            WHERE a.role=? AND e.kind='model_timeout'
+              AND json_extract(s.provider,'$.endpoint')=?
+              AND julianday(e.time)>=julianday('now')-(?/86400.0)""",
+            (role, provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN))
+        malformed_models.update(item["model"] for item in recent_timeouts if item["model"])
         with self.model_ready:
             now_mono = time.monotonic()
             healthy = [item for item in available if self.model_timeout_until.get(
