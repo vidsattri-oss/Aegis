@@ -927,6 +927,23 @@ class WorkspaceTest(unittest.TestCase):
         self.assertGreater(store.dream()["synthesized"], 0)
         self.assertGreater(store.memory_health()["links"], 1)
 
+    def test_failure_memory_is_scoped_to_its_originating_stage(self):
+        lead = self.lead(DockerFixture())
+        store = lead.store
+        project = store.project("Stage scoped memory", "")
+        problem_text = "The draft contains a URL absent from request and repository notes."
+        store.remember(project["id"], [("fix", "lead recovered", "Keep the target pending verification.")],
+                       problem=problem_text)
+        lead_nodes = store.retrieve("draft URL request repository target", project=project["id"], stage="lead")
+        research_nodes = store.retrieve("draft URL request repository target", project=project["id"], stage="research")
+        self.assertEqual({node["kind"] for node in lead_nodes}, {"fix", "problem"})
+        self.assertEqual(research_nodes, [])
+
+        store.remember(project["id"], [("fix", "Research recovered", "Cite the verified documentation source and official URLs.")],
+                       stage="research", problem="No verified documentation source was cited.")
+        research_nodes = store.retrieve("verified documentation source cited official URLs", project=project["id"], stage="research")
+        self.assertEqual({node["kind"] for node in research_nodes}, {"fix", "problem"})
+
     def test_concurrent_sessions_skip_a_project_already_using_a_worker(self):
         lead = self.lead(DockerFixture())
         lead.configure_execution({"sessions": 2})

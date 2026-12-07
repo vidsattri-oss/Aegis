@@ -1003,7 +1003,7 @@ class Lead:
     def run_stage(self, session, tree, stage, approved, previous, sample, extensions):
         sid = session["id"]
         failure = None
-        memory = self.store.retrieve(session["prompt"] + " " + stage, project=session["project_id"])
+        memory = self.store.retrieve(session["prompt"] + " " + stage, project=session["project_id"], stage=stage)
         plan = approved.get("lead", {})
         assigned = plan.get("stages", {}).get(stage)
         stage_advisors = any(item.get("stage") == stage for item in plan.get("specialists", []))

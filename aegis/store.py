@@ -465,7 +465,7 @@ class Store:
         session["tokens"] = sum(a["input_tokens"] + a["output_tokens"] for a in session["agents"])
         return session
 
-    def retrieve(self, query, limit=6, *, project=None):
+    def retrieve(self, query, limit=6, *, project=None, stage=None):
         terms = set(re.findall(r"[a-z0-9]{4,}", query.lower()))
         ranked = []
         candidates = self.rows("""SELECT * FROM memory_nodes n WHERE
@@ -474,15 +474,50 @@ class Store:
                                          WHERE m.node_id=n.id AND p.github_url IS NOT NULL))
             ORDER BY weight DESC,last_used DESC LIMIT 500""", (project, project, project))
         for node in candidates:
+            if stage and node["kind"] in ("fix", "problem"):
+                node_stage = self.memory_stage(node)
+                if node_stage != stage:
+                    continue
             text = set(re.findall(r"[a-z0-9]{4,}", (node["label"] + " " + node["body"]).lower()))
             overlap = len(terms & text)
             if overlap:
                 ranked.append((overlap * (1 + node["weight"]) ** 0.5, node["id"], node))
         return [node for _, _, node in sorted(ranked, reverse=True)[:limit]]
 
+    def memory_stage(self, node):
+        aliases = {
+            "lead": ("lead", "lead plan", "plan"),
+            "research": ("research",),
+            "architecture": ("architecture",),
+            "design": ("design",),
+            "development": ("development",),
+            "qa": ("qa", "testing"),
+            "deploy": ("deploy", "release"),
+        }
+        label = node["label"].strip().lower()
+        if node["kind"] == "problem" and label.startswith("recovered ") and label.endswith(" failure"):
+            stage_label = label[len("recovered "):-len(" failure")].strip()
+        else:
+            stage_label = label
+        for stage, names in aliases.items():
+            if any(stage_label == name or stage_label.startswith(name + " ") for name in names):
+                return stage
+        if node["kind"] == "problem":
+            # Older problem nodes have a generic label. Their resolved fix keeps the stage.
+            related = self.rows("""SELECT target_node.* FROM memory_edges edge
+                JOIN memory_nodes target_node ON target_node.id=edge.target
+                WHERE edge.source=? AND edge.kind='resolved_by'""", (node["id"],))
+            for target in related:
+                stage = self.memory_stage(target)
+                if stage:
+                    return stage
+        return None
+
     @staticmethod
-    def _node(db, kind, label, body, project):
-        identity = hashlib.sha256((kind + "\0" + " ".join(body.lower().split())).encode()).hexdigest()[:24]
+    def _node(db, kind, label, body, project, stage=None):
+        scope = stage if stage and kind in ("fix", "problem") else ""
+        scoped_identity = kind + ("\0" + scope if scope else "")
+        identity = hashlib.sha256((scoped_identity + "\0" + " ".join(body.lower().split())).encode()).hexdigest()[:24]
         db.execute("INSERT OR IGNORE INTO memory_nodes VALUES (?,?,?,?,1,?,?)",
                    (identity, kind, label[:150], body[:3000], now(), now()))
         if project:
@@ -491,14 +526,16 @@ class Store:
 
     def remember(self, project, records, applied=(), session_id=None, stage=None, problem=None):
         with self.db() as db:
-            saved = [self._node(db, kind, self.redact(label), self.redact(body), project)
+            saved = [self._node(db, kind, self.redact(label), self.redact(body), project, stage=stage)
                      for kind, label, body in records]
             for node in applied:
                 cursor = db.execute("INSERT OR IGNORE INTO memory_usage VALUES (?,?,?)", (node, session_id, stage))
                 if cursor.rowcount:
                     db.execute("UPDATE memory_nodes SET weight=weight+1,last_used=? WHERE id=?", (now(), node))
             if problem and saved:
-                source = self._node(db, "problem", "Recovered stage failure", self.redact(problem), project)
+                stage_label = stage or "stage"
+                source = self._node(db, "problem", f"Recovered {stage_label} failure", self.redact(problem),
+                                    project, stage=stage)
                 self._edge(db, source, saved[0], "resolved_by")
             for source, target in zip(saved, saved[1:]):
                 if source != target:
