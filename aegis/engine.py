@@ -308,6 +308,8 @@ class Lead:
         self.timeout = max(30, min(900, int(configured_stage_timeout or "240")))
         self.research_timeout = (self.timeout if configured_stage_timeout is not None
                                  else max(self.timeout, 360))
+        self.development_timeout = (self.timeout if configured_stage_timeout is not None
+                                    else max(self.timeout, 360))
         self.dream_interval = max(10, int(environment("AEGIS_DREAM_INTERVAL", "300")))
         self.preview_lifetime = max(30, min(86400, int(environment("AEGIS_PREVIEW_SECONDS", "3600"))))
         self.workers = ThreadPoolExecutor(max_workers=MAX_SESSIONS, thread_name_prefix="factory")
@@ -1024,7 +1026,9 @@ class Lead:
                 if set(config) - {"runtime", "mode", "entry"} == {"description"}:
                     recovered_candidate = draft
         for number in range(1, ATTEMPTS + 1):
-            attempt_timeout = self.research_timeout if stage == "research" and not sample else self.timeout
+            attempt_timeout = (self.research_timeout if stage == "research" and not sample
+                               else self.development_timeout if stage == "development" and not sample
+                               else self.timeout)
             until = time.monotonic() + attempt_timeout
             self.check(sid, until)
             self.check_budget(session["project_id"], session["provider"], require_price=False)
@@ -2096,7 +2100,7 @@ class Lead:
             if remaining_budget is not None and settings["kind"] == "claude-code":
                 settings = {**settings, "remaining_model_budget": remaining_budget}
             try:
-                result, usage = self.model(settings, key, persona, data, min(150, remaining))
+                result, usage = self.model(settings, key, persona, data, remaining)
             except Exception as exc:
                 if isinstance(exc, ProviderRateLimited) and endpoint:
                     with self.model_ready:

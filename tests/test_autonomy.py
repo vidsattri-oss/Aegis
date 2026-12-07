@@ -49,16 +49,29 @@ class AutonomyTest(unittest.TestCase):
         self.assertIn(minimum_round, (59, 60))
 
     def test_research_timeout_is_extended_by_default_and_honors_operator_override(self):
+        timeouts = []
+
+        def model(_settings, _key, _persona, _data, timeout):
+            timeouts.append(timeout)
+            return '{"summary":"Fixture"}', (1, 1)
+
         with patch("aegis.engine.environment", side_effect=lambda _name, default=None: default):
-            lead = self.lead(test_workspace.DockerFixture())
+            lead = self.lead(test_workspace.DockerFixture(), model=model)
         self.assertEqual(lead.timeout, 240)
         self.assertEqual(lead.research_timeout, 360)
+        self.assertEqual(lead.development_timeout, 360)
+
+        project = lead.create_project("Model timeout budget")
+        sid = lead.store.session(project["id"], "Verify timeout budget", provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"}))
+        lead.call_model(sid, lead.get(sid)["provider"], "", "persona", {}, time.monotonic() + 300)
+        self.assertGreater(timeouts[-1], 290)
 
         with patch("aegis.engine.environment", side_effect=lambda name, default=None:
                    "300" if name == "AEGIS_STAGE_TIMEOUT" else default):
             configured = self.lead(test_workspace.DockerFixture())
         self.assertEqual(configured.timeout, 300)
         self.assertEqual(configured.research_timeout, 300)
+        self.assertEqual(configured.development_timeout, 300)
 
     def test_adaptive_limit_accounts_for_heavy_qa_previews_and_missing_measurements(self):
         policy = execution_policy({"adaptive_sessions": True, "sessions": 6})
