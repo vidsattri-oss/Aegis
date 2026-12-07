@@ -946,7 +946,8 @@ class Lead:
         if stage == "development":
             data["previous_source"] = previous
             data["runtime_contract"] = (
-                'harness.json uses the approved runtime and mode, plus an "entry" path for Python or Node. '
+                'harness.json allows only "runtime", "mode", and (only for Python or Node) "entry". '
+                'For static runtime with web mode, include "index.html" at the root and omit "entry" from harness.json. '
                 "Web servers bind to HOST/PORT (127.0.0.1:8080). Use standard libraries by default. "
                 "Python dependencies are all direct/transitive name==version pins in requirements.txt and need "
                 "a curated offline wheelhouse; npm requires a v2/v3 content-integrity package-lock and offline cache. "
@@ -2764,6 +2765,10 @@ class Lead:
                         candidate = {**candidate, "files": {**files, "harness.json": encode(config)}}
                 validate(stage, candidate, architecture=approved.get("architecture"))
             except ValueError as exc:
+                if ("model_settings" in agent and (
+                        not isinstance(submitted.get("summary"), str) or not submitted["summary"].strip()
+                        or not isinstance(submitted.get("files"), dict))):
+                    self.record_model_format_failure(session, "development", agent, agent["model_settings"])
                 sanitized = self.store.redact(submitted)
                 encoded = encode(sanitized)
                 repair = sanitized if self.store.redact(encoded) == encoded else None

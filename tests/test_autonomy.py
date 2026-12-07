@@ -12,9 +12,9 @@ from zipfile import ZipFile
 
 import test_workspace
 from aegis import demo
-from aegis.contracts import CONTRACTS, validate
+from aegis.contracts import CONTRACTS, PERSONAS, validate
 from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
-                          omit_unapproved_planning_urls, planning_urls, research_discovery_budget)
+                          omit_unapproved_planning_urls, planning_urls, research_discovery_budget, with_model_pool)
 from aegis.integrations import provider_settings
 from aegis.role_tools import invoke
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
@@ -874,3 +874,42 @@ class AutonomyTest(unittest.TestCase):
                 repaired, _ = lead.produce(session, "architecture", data, {"lead": demo.EXAMPLES["lead"]},
                                            agent, time.monotonic() + 15, False)
         self.assertEqual(repaired["runtime"], "python")
+
+    def test_development_broken_schema_fails_over_and_runtime_contract_names_static_requirements(self):
+        pools = []
+        calls = []
+
+        def model(settings, _key, persona, data, _timeout):
+            if data.get("task") == "choose_agent_model":
+                ids = [item["id"] for item in data["available_models"]]
+                pools.append((data["role"], ids))
+                chosen = "bad-schema" if "bad-schema" in ids else ids[0]
+                return json.dumps({"model": chosen, "reason": "Select available model."}), (1, 1)
+            if persona.startswith(PERSONAS["review"]):
+                return json.dumps({"passed": True, "checks": ["Build"], "feedback": "Accepted."}), (2, 2)
+            calls.append((settings["model"], data["runtime_contract"]))
+            if settings["model"] == "bad-schema":
+                return json.dumps({"final{": 1.0, "files": demo.EXAMPLES["development"]["files"]}), (2, 2)
+            return json.dumps(demo.EXAMPLES["development"]), (2, 2)
+
+        lead = self.lead(test_workspace.DockerFixture(), model=model, scan=lambda *_: [])
+        base = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "good"})
+        provider = with_model_pool(base, [{"id": "bad-schema", "chat": True}, {"id": "good", "chat": True},
+                                          {"id": "backup", "chat": True}], {})
+        project = lead.create_project("Development schema failover")
+        sid = lead.store.session(project["id"], "Build the static web app.", provider)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        approved = {"lead": demo.EXAMPLES["lead"], "architecture": demo.EXAMPLES["architecture"]}
+        artifact = lead.run_stage(session, lead.repo.checkout(session), "development", approved, {}, False, None)
+
+        self.assertEqual(artifact, demo.EXAMPLES["development"])
+        self.assertEqual(pools, [
+            ("development", ["bad-schema", "good", "backup"]),
+            ("development", ["good", "backup"]),
+            ("review", ["good", "backup"]),
+        ])
+        self.assertEqual([name for name, _ in calls], ["bad-schema", "good"])
+        self.assertIn('include "index.html" at the root and omit "entry"', calls[0][1])
+        failure = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_format_failure'", (sid,))
+        self.assertEqual(failure["payload"]["model"], "bad-schema")
