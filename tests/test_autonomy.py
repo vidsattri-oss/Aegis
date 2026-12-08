@@ -910,6 +910,49 @@ class AutonomyTest(unittest.TestCase):
             ("review", ["good", "backup"]),
         ])
         self.assertEqual([name for name, _ in calls], ["bad-schema", "good"])
-        self.assertIn('include "index.html" at the root and omit "entry"', calls[0][1])
+        self.assertIn('harness.json MUST be exactly {"runtime":"static","mode":"web"}', calls[0][1])
         failure = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_format_failure'", (sid,))
         self.assertEqual(failure["payload"]["model"], "bad-schema")
+
+    def test_rate_limited_model_fails_over_and_expired_cooldowns_recover(self):
+        pools = []
+
+        def model(settings, _key, _persona, data, _timeout):
+            if data.get("task") == "choose_agent_model":
+                ids = [item["id"] for item in data["available_models"]]
+                pools.append(ids)
+                chosen = "throttled" if "throttled" in ids else ids[0]
+                return json.dumps({"model": chosen, "reason": "Select available model."}), (1, 1)
+            if settings["model"] == "throttled":
+                raise ProviderRateLimited(60)
+            return json.dumps({"summary": "Recovered response"}), (2, 2)
+
+        lead = self.lead(test_workspace.DockerFixture(), model=model)
+        base = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "steady"})
+        provider = with_model_pool(base, [{"id": "throttled", "chat": True}, {"id": "steady", "chat": True},
+                                          {"id": "backup", "chat": True}], {})
+        project = lead.create_project("Rate limit failover")
+        sid = lead.store.session(project["id"], "Recover after rate limit", provider)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        data = {"stage": "architecture", "assignment": "Design the system", "retry_context": None}
+
+        with self.assertRaises(ProviderRateLimited):
+            with lead.agent(session, "architecture", "architecture", 1, data, time.monotonic() + 5) as agent:
+                lead.ask_model(session, "architecture", data, agent, time.monotonic() + 5, False)
+
+        # Clear in-memory timers to verify both SQLite cooldown persistence and expiry recovery.
+        lead.provider_retry_at.clear()
+        lead.model_timeout_until.clear()
+        with lead.agent(session, "architecture", "architecture", 2, data, time.monotonic() + 5) as agent:
+            result = lead.ask_model(session, "architecture", data, agent, time.monotonic() + 5, False)
+        self.assertEqual(result, {"summary": "Recovered response"})
+        self.assertEqual(pools, [["throttled", "steady", "backup"], ["steady", "backup"]])
+
+        # Age the recorded cooldown past MODEL_TIMEOUT_COOLDOWN and confirm the deployment returns.
+        lead.store.write("UPDATE events SET time=datetime('now','-10 minutes') WHERE session_id=? AND kind='model_timeout'",
+                         (sid,))
+        lead.model_timeout_until.clear()
+        with lead.agent(session, "architecture", "architecture", 3, data, time.monotonic() + 5) as agent:
+            lead.choose_agent_model(session, "architecture", data, agent, time.monotonic() + 5)
+        self.assertEqual(pools[-1], ["throttled", "steady", "backup"])

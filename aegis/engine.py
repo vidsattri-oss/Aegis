@@ -947,7 +947,8 @@ class Lead:
             data["previous_source"] = previous
             data["runtime_contract"] = (
                 'harness.json allows only "runtime", "mode", and (only for Python or Node) "entry". '
-                'For static runtime with web mode, include "index.html" at the root and omit "entry" from harness.json. '
+                'For static runtime with web mode, harness.json MUST be exactly {"runtime":"static","mode":"web"} '
+                '(no "entry" or "index" keys) and files MUST include "index.html" at the root. '
                 "Web servers bind to HOST/PORT (127.0.0.1:8080). Use standard libraries by default. "
                 "Python dependencies are all direct/transitive name==version pins in requirements.txt and need "
                 "a curated offline wheelhouse; npm requires a v2/v3 content-integrity package-lock and offline cache. "
@@ -1861,6 +1862,7 @@ class Lead:
                 JOIN sessions s ON s.id=a.session_id
                 WHERE a.role=? AND json_extract(s.provider,'$.endpoint')=?
                   AND call.kind='tool_call' AND json_extract(call.payload,'$.tool')='model.chat'
+                  AND julianday(call.time)>=julianday('now')-(?/86400.0)
                   AND EXISTS (SELECT 1 FROM events invalid
                       WHERE invalid.attempt_id=a.id AND invalid.kind='tool_result'
                         AND json_extract(invalid.payload,'$.tool')='model.chat'
@@ -1874,6 +1876,7 @@ class Lead:
                 JOIN sessions s ON s.id=a.session_id
                 WHERE a.role=? AND json_extract(s.provider,'$.endpoint')=?
                   AND failure.kind='model_format_failure'
+                  AND julianday(failure.time)>=julianday('now')-(?/86400.0)
                 GROUP BY json_extract(failure.payload,'$.model')
             ), latest_failures AS (
                 SELECT model, MAX(last_failure) AS last_failure FROM failures GROUP BY model
@@ -1890,13 +1893,16 @@ class Lead:
             SELECT failed.model FROM latest_failures failed
             LEFT JOIN successes success ON success.model=failed.model
             WHERE failed.last_failure>COALESCE(success.last_success,0)""",
-            (role, provider.get("endpoint"), role, provider.get("endpoint"), role, provider.get("endpoint")))
+            (role, provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN,
+             role, provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN,
+             role, provider.get("endpoint")))
         malformed_models = {item["model"] for item in format_failures if item["model"]}
         unresolved_timeouts = self.store.rows("""WITH failures AS (
                 SELECT json_extract(e.payload,'$.model') AS model, MAX(e.id) AS last_failure
                 FROM events e JOIN attempts a ON a.id=e.attempt_id JOIN sessions s ON s.id=a.session_id
                 WHERE e.kind='model_timeout'
                   AND json_extract(s.provider,'$.endpoint')=?
+                  AND julianday(e.time)>=julianday('now')-(?/86400.0)
                 GROUP BY json_extract(e.payload,'$.model')
             ), successes AS (
                 SELECT json_extract(e.payload,'$.model') AS model, MAX(e.id) AS last_success
@@ -1909,7 +1915,7 @@ class Lead:
             SELECT failure.model FROM failures failure
             LEFT JOIN successes success ON success.model=failure.model
             WHERE failure.last_failure>COALESCE(success.last_success,0)""",
-            (provider.get("endpoint"), provider.get("endpoint")))
+            (provider.get("endpoint"), MODEL_TIMEOUT_COOLDOWN, provider.get("endpoint")))
         malformed_models.update(item["model"] for item in unresolved_timeouts if item["model"])
         with self.model_ready:
             now_mono = time.monotonic()
@@ -2051,10 +2057,19 @@ class Lead:
             except ProviderRateLimited as exc:
                 if radio:
                     raise
-                if retry >= len(PROVIDER_RATE_LIMIT_RETRY_DELAYS):
-                    raise
-                delay = max(exc.retry_after, PROVIDER_RATE_LIMIT_RETRY_DELAYS[retry])
-                if delay >= self.check(sid, until):
+                delay = max(exc.retry_after, PROVIDER_RATE_LIMIT_RETRY_DELAYS[min(retry, len(PROVIDER_RATE_LIMIT_RETRY_DELAYS) - 1)])
+                if retry >= len(PROVIDER_RATE_LIMIT_RETRY_DELAYS) or delay >= self.check(sid, until):
+                    if attempt is not None and sid is not None:
+                        endpoint = settings.get("endpoint")
+                        deployment = (endpoint, settings.get("model"))
+                        with self.model_ready:
+                            stamp = time.monotonic()
+                            self.model_timeout_until = {model: expiry for model, expiry in self.model_timeout_until.items()
+                                                        if expiry > stamp}
+                            self.model_timeout_until[deployment] = stamp + max(delay, MODEL_TIMEOUT_COOLDOWN)
+                        self.store.event(sid, "model_timeout", {"model": settings.get("model"),
+                            "cooldown_seconds": MODEL_TIMEOUT_COOLDOWN,
+                            "message": "Skipped in automatic selection for five minutes after rate-limit exhaustion."}, attempt)
                     raise
                 with self.model_ready:
                     endpoint = settings.get("endpoint")
