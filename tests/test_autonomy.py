@@ -956,3 +956,14 @@ class AutonomyTest(unittest.TestCase):
         with lead.agent(session, "architecture", "architecture", 3, data, time.monotonic() + 5) as agent:
             lead.choose_agent_model(session, "architecture", data, agent, time.monotonic() + 5)
         self.assertEqual(pools[-1], ["throttled", "steady", "backup"])
+
+        # An active endpoint cooldown exceeding the 30s selector budget falls back without failing or quarantining lead.
+        lead.provider_retry_at[base["endpoint"]] = time.monotonic() + 57
+        before_calls = len(pools)
+        before_timeouts = len(lead.store.rows("SELECT id FROM events WHERE session_id=? AND kind='model_timeout'", (sid,)))
+        with lead.agent(session, "qa", "qa", 1, {"stage": "qa", "assignment": "Verify"}, time.monotonic() + 120) as agent:
+            chosen = lead.choose_agent_model(session, "qa", {"stage": "qa"}, agent, time.monotonic() + 120)
+        self.assertIn(chosen["model"], {"throttled", "steady", "backup"})
+        self.assertEqual(len(pools), before_calls)
+        self.assertEqual(len(lead.store.rows("SELECT id FROM events WHERE session_id=? AND kind='model_timeout'", (sid,))),
+                         before_timeouts)

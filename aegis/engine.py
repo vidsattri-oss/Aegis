@@ -1965,22 +1965,26 @@ class Lead:
                        "Consider the task, context size, supplied capabilities, prices and observed failures. "
                        "Do not invent context limits, prices, or measured performance. Only supplied observations are verified. "
                        'Return only {"model":"an available model ID","reason":"brief explanation"}.')
-        self.store.event(session["id"], "tool_call", {"tool": "lead.choose_model", "model": router["model"],
-                                                     "role": role, "input": request}, agent["id"])
-        try:
-            raw, _ = self.call_model(session["id"], router, self.credentials.get(router), instruction,
-                                     self.store.redact(request), min(until, time.monotonic() + 30), attempt=agent["id"])
-            decision = json.loads(raw)
-            require(isinstance(decision, dict) and decision.get("model") in outcomes,
-                    "Lead selected a model outside the available pool")
-            require(isinstance(decision.get("reason"), str) and 0 < len(decision["reason"]) <= 1000,
-                    "Lead model selection needs a reason")
-            require(self.store.redact(decision) == decision, "Lead model selection contained credential-like text")
-            selected, reason = decision["model"], decision["reason"]
-        except (BudgetPaused, ProviderRateLimited, Cancelled):
-            raise
-        except (ValueError, OSError, RuntimeError):
-            pass
+        router_deadline = min(until, time.monotonic() + 30)
+        with self.model_ready:
+            router_cooldown = self.provider_retry_at.get(router.get("endpoint"), 0) - time.monotonic()
+        if router_cooldown < max(0, router_deadline - time.monotonic()):
+            self.store.event(session["id"], "tool_call", {"tool": "lead.choose_model", "model": router["model"],
+                                                         "role": role, "input": request}, agent["id"])
+            try:
+                raw, _ = self.call_model(session["id"], router, self.credentials.get(router), instruction,
+                                         self.store.redact(request), router_deadline, attempt=agent["id"])
+                decision = json.loads(raw)
+                require(isinstance(decision, dict) and decision.get("model") in outcomes,
+                        "Lead selected a model outside the available pool")
+                require(isinstance(decision.get("reason"), str) and 0 < len(decision["reason"]) <= 1000,
+                        "Lead model selection needs a reason")
+                require(self.store.redact(decision) == decision, "Lead model selection contained credential-like text")
+                selected, reason = decision["model"], decision["reason"]
+            except (BudgetPaused, Cancelled):
+                raise
+            except (ValueError, OSError, RuntimeError, ProviderRateLimited):
+                pass
         self.store.event(session["id"], "model_selected", {"model": selected, "role": role, "message": reason}, agent["id"])
         return model_for_role({**provider, "role_models": {**provider.get("role_models", {}), role: selected}}, role)
 
