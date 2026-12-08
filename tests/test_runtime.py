@@ -207,6 +207,40 @@ class RuntimeTest(unittest.TestCase):
                     runtime.relay()
         self.assertEqual(connection.close.call_count, 2)
 
+    def test_browser_journeys_print_diagnostics_even_when_step_fails(self):
+        page, locator, context, browser, playwright = (Mock() for _ in range(5))
+        handlers = {}
+        page.locator.return_value = locator
+        page.on.side_effect = lambda name, fn: handlers.__setitem__(name, fn)
+        context.new_page.return_value = page
+        browser.new_context.return_value = context
+        playwright.chromium.launch.return_value = browser
+        browser.version = "134.0"
+        page.goto.return_value = SimpleNamespace(ok=True, status=200, url="http://127.0.0.1:8080/",
+                                                 headers={"content-type": "text/html"})
+
+        def fail_expect(_target):
+            handlers["console"](SimpleNamespace(type="error", text="EventSource MIME type mismatch"))
+            checker = Mock()
+            checker.to_contain_text.side_effect = AssertionError("Expected Live")
+            return checker
+
+        session = MagicMock()
+        session.__enter__.return_value = playwright
+        api = SimpleNamespace(expect=fail_expect, sync_playwright=lambda: session)
+        journeys = [{"name": "Fails", "steps": [
+            {"action": "goto", "path": "/"},
+            {"action": "text", "selector": "#connection", "value": "Live"},
+        ]}]
+        with patch.dict(sys.modules, {"playwright.sync_api": api}):
+            with self.assertRaises(AssertionError):
+                runtime.browser_journeys(journeys)
+        browser.close.assert_called_once_with()
+        output = self.output.getvalue()
+        self.assertIn("Browser network audit:", output)
+        self.assertIn('Browser diagnostics: {"uncaught_errors": 0, "console_errors": 1, '
+                      '"messages": ["EventSource MIME type mismatch"]}', output)
+
 
 class DockerTransportTest(unittest.TestCase):
     def test_worker_transport_validates_messages_and_closes_container(self):

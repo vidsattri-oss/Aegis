@@ -16,7 +16,7 @@ from aegis import demo
 from aegis.contracts import CONTRACTS, PERSONAS, validate
 from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
                           omit_unapproved_planning_urls, planning_urls, research_discovery_budget, with_model_pool)
-from aegis.integrations import TransientProviderError, provider_settings
+from aegis.integrations import ProviderDeploymentError, TransientProviderError, provider_settings
 from aegis.role_tools import invoke
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
@@ -999,3 +999,114 @@ class AutonomyTest(unittest.TestCase):
                 patch.object(lead.closed, "wait", return_value=False):
             with self.assertRaises(TransientProviderError):
                 lead.call_model(sid, settings, "", "persona", {}, time.monotonic() + 30)
+
+    def test_deployment_404_quarantines_model_and_avoids_reselecting_it(self):
+        pools = []
+        selected = []
+
+        def model(settings, _key, _persona, data, _timeout):
+            if data.get("task") == "choose_agent_model":
+                ids = [item["id"] for item in data["available_models"]]
+                pools.append(ids)
+                if settings["model"] == "dead-router":
+                    raise ProviderDeploymentError("endpoint returned HTTP 404")
+                return json.dumps({"model": ids[0], "reason": "Select available model."}), (1, 1)
+            selected.append(settings["model"])
+            if settings["model"] == "dead-worker":
+                raise ProviderDeploymentError("endpoint returned HTTP 404")
+            return json.dumps({"summary": "Healthy deployment response"}), (2, 2)
+
+        lead = self.lead(test_workspace.DockerFixture(), model=model)
+        project = lead.create_project("Deployment 404 quarantine")
+        base = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "healthy-a"})
+        provider = with_model_pool(
+            base,
+            [{"id": "dead-router", "chat": True}, {"id": "dead-worker", "chat": True},
+             {"id": "healthy-a", "chat": True}, {"id": "healthy-b", "chat": True}],
+            {},
+        )
+        sid = lead.store.session(project["id"], "Recover from missing deployment", provider)
+        session = lead.get(sid)
+        session["execution"] = lead.execution_settings()
+        data = {"stage": "architecture", "assignment": "Define architecture", "retry_context": None}
+
+        # Router fails with 404 (or falls back to dead-worker which fails with 404); both are quarantined.
+        with patch("aegis.engine.model_for_role", side_effect=[
+            {**base, "model": "dead-router"},
+            {**base, "model": "dead-router"},
+            {**base, "model": "dead-worker"},
+        ]):
+            with lead.agent(session, "architecture", "architecture", 1, data, time.monotonic() + 10) as agent:
+                with self.assertRaises(ProviderDeploymentError):
+                    lead.ask_model(session, "architecture", data, agent, time.monotonic() + 10, False)
+
+        # Next attempt excludes both quarantined 404 deployments from selector pool and picks healthy-a.
+        with lead.agent(session, "architecture", "architecture", 2, data, time.monotonic() + 10) as agent:
+            result = lead.ask_model(session, "architecture", data, agent, time.monotonic() + 10, False)
+        self.assertEqual(result, {"summary": "Healthy deployment response"})
+        self.assertEqual(pools[-1], ["healthy-a", "healthy-b"])
+        self.assertEqual(selected[-1], "healthy-a")
+
+    def test_specialist_repairs_invalid_schema_once_before_failing(self):
+        lead = self.lead(test_workspace.DockerFixture())
+        project = lead.create_project("Specialist schema repair")
+        sid = lead.store.session(project["id"], "Check behavior", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = execution_plan(execution_policy({}), None)
+        plan = {**demo.EXAMPLES["lead"], "specialists": [{
+            "name": "Runtime Advisor", "persona": "Specialist", "assignment": "Review runtime",
+            "stage": "qa", "criterion": "AC1", "paths": ["index.html"], "deliverable": "Findings",
+        }]}
+        data = {"request": "Verify page", "approved": {"lead": plan, "architecture": demo.EXAMPLES["architecture"]},
+                "operator_notes": []}
+        calls = []
+
+        def fake_ask(_session, _role, inputs, _agent, _until, _sample, **_kwargs):
+            calls.append(inputs)
+            if len(calls) == 1:
+                return {"findings": ["Missing summary field."], "recommendations": ["Add summary."]}
+            return {"summary": "Repaired specialist summary.", "findings": ["Checked index.html."],
+                    "recommendations": ["Keep simulated client telemetry."]}
+
+        with patch.object(lead, "ask", side_effect=fake_ask):
+            reports = lead.delegate(session, plan, data, 1, time.monotonic() + 10, True, "parent-1",
+                                    stage="qa", source={"index.html": "<main></main>"})
+        self.assertEqual(len(calls), 2)
+        self.assertIn("Missing or invalid summary", calls[1]["tool_feedback"]["result"]["error"])
+        self.assertEqual(reports[0]["report"]["summary"], "Repaired specialist summary.")
+
+    def test_static_qa_plan_receives_contract_and_rejects_sse_content_type(self):
+        lead = self.lead(test_workspace.DockerFixture())
+        project = lead.create_project("Static QA guard")
+        sid = lead.store.session(project["id"], "Static dashboard", provider_settings({"kind": "demo"}))
+        session = lead.get(sid)
+        session["execution"] = execution_plan(execution_policy({}), None)
+        approved = {
+            "lead": demo.EXAMPLES["lead"],
+            "architecture": demo.EXAMPLES["architecture"],
+            "development": {
+                "summary": "Static app",
+                "files": {"harness.json": '{"runtime":"static","mode":"web"}', "index.html": "<main></main>"},
+            },
+        }
+        data = lead.context(session, "qa", approved, {}, None, [])
+        self.assertIn("plain static HTTP server", data["runtime_contract"])
+        self.assertIn("text/event-stream", data["runtime_contract"])
+
+        sse_qa = {
+            "summary": "Check SSE",
+            "checks": copy.deepcopy(demo.EXAMPLES["qa"]["checks"]),
+            "journeys": [{"name": "SSE", "steps": [
+                {"action": "goto", "path": "/events", "expect_content_type": "text/event-stream"},
+                {"action": "visible", "selector": "body"},
+            ]}],
+        }
+        valid_qa = copy.deepcopy(demo.EXAMPLES["qa"])
+        drafts = [sse_qa, valid_qa]
+        with lead.agent(session, "qa", "qa", 1, data, time.monotonic() + 10) as agent:
+            self.assertIn("plain static HTTP server", agent["persona"])
+            with patch.object(lead, "ask", side_effect=lambda *_, **__: drafts.pop(0)):
+                artifact, _ = lead.produce(session, "qa", data, approved, agent, time.monotonic() + 10, True)
+        self.assertEqual(artifact["journeys"][0]["steps"][0]["path"], "/")
+        validation = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='qa_plan_validation'", (sid,))
+        self.assertIn("text/event-stream", validation["payload"]["message"])

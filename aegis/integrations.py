@@ -21,10 +21,15 @@ DEFAULT_HOSTS = (
     "pypi.org", "registry.npmjs.org", "advisories.gitlab.com",
 )
 TRANSIENT_HTTP_STATUSES = frozenset({408, 502, 503, 504})
+UNAVAILABLE_DEPLOYMENT_HTTP_STATUSES = frozenset({404, 410})
 
 
 class TransientProviderError(RuntimeError):
     """Retryable upstream gateway or malformed HTTP transport failure."""
+
+
+class ProviderDeploymentError(RuntimeError):
+    """Unavailable or missing remote model deployment error."""
 OSV = "https://api.osv.dev/v1/querybatch"
 NAME = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9_.-]{0,125}\Z", re.I)
 PYTHON_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]{0,125})==([0-9][A-Za-z0-9_.+!-]{0,79})\Z")
@@ -104,6 +109,8 @@ def request(url, *, payload=None, headers=None, timeout=30, limit=MAX_BYTES * 2,
                 raise ProviderRateLimited(rate_limit_delay(response))
             if response.status in TRANSIENT_HTTP_STATUSES:
                 raise TransientProviderError(f"{location.hostname} returned HTTP {response.status}")
+            if response.status in UNAVAILABLE_DEPLOYMENT_HTTP_STATUSES:
+                raise ProviderDeploymentError(f"{location.hostname} returned HTTP {response.status}")
             raise RuntimeError(f"{location.hostname} returned HTTP {response.status}")
         chunks = bytearray()
         while len(chunks) <= limit:

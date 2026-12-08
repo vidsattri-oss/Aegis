@@ -309,17 +309,17 @@ def browser_journeys(journeys):
                     evidence = api_response_observation(response)
                     if evidence:
                         print("Browser API response: " + json.dumps(evidence), flush=True)
-            request_paths = sorted({f"{item['method']} {item['path']}" for item in local_requests})
-            network = {"local_requests": request_paths, "external_requests_blocked": len(external_requests),
+        finally:
+            network = {"local_requests": sorted({f"{item['method']} {item['path']}" for item in local_requests}),
+                       "external_requests_blocked": len(external_requests),
                        "external_fetches": 0}
             print("Browser network audit: " + json.dumps(network), flush=True)
             diagnostics = {"uncaught_errors": len(page_errors), "console_errors": len(console_errors),
                            "messages": (page_errors + console_errors)[:5]}
             print("Browser diagnostics: " + json.dumps(diagnostics), flush=True)
-            if external_requests:
-                raise RuntimeError("Application attempted an external network request; the sandbox blocked it")
-        finally:
             browser.close()
+        if external_requests:
+            raise RuntimeError("Application attempted an external network request; the sandbox blocked it")
 
 
 def qa(config):

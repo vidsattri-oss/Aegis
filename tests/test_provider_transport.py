@@ -167,3 +167,12 @@ class ProviderTransportTest(unittest.TestCase):
         with patch("aegis.integrations.request", return_value=(b"[]", "application/json")):
             with self.assertRaisesRegex(integrations.TransientProviderError, "non-object JSON payload"):
                 integrations.complete(settings, "", "persona", {}, 5)
+
+    def test_missing_deployment_http_statuses_raise_provider_deployment_error(self):
+        for status in (404, 410):
+            response = Mock(status=status)
+            conn = Mock()
+            conn.getresponse.return_value = response
+            with patch("aegis.integrations.http.client.HTTPConnection", return_value=conn):
+                with self.assertRaisesRegex(integrations.ProviderDeploymentError, f"returned HTTP {status}"):
+                    integrations.request("http://127.0.0.1:8181/v1/chat/completions", payload={"model": "missing"})

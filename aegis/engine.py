@@ -12,7 +12,7 @@ import time
 import traceback
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
@@ -26,7 +26,7 @@ from .contracts import (CONTRACTS, DEMO_PASSWORD, DEMO_PASSWORD_ENV, GUARD, INJE
                         require, scoped_plan, validate, validate_workstream_patch, validate_workstreams)
 from .extensions import BROWSER_SKILL_BYTES, Extensions, atomic_text, bounded_text, browser_skill, configuration
 from .mcp_oauth import MCPOAuth
-from .integrations import (DEFAULT_HOSTS, NAME, VERSION, TransientProviderError, advisories, complete,
+from .integrations import (DEFAULT_HOSTS, NAME, VERSION, ProviderDeploymentError, TransientProviderError, advisories, complete,
                            environment_provider, fetch_source, foundry_project_endpoint, initial_provider,
                            list_provider_models, packages, provider_key, provider_settings, reports_charge)
 from .repository import Repository, github_url
@@ -971,6 +971,22 @@ class Lead:
                 data["repair"] = {"candidate": repair["development"], "failed_checks": repair["qa"],
                                   "failure": repair["failure"], "round": len(repair["history"]),
                                   "prior_failures": [item["failure"] for item in repair["history"][:-1]]}
+        if stage == "qa":
+            config = {}
+            raw_manifest = approved.get("development", {}).get("files", {}).get("harness.json")
+            if isinstance(raw_manifest, str):
+                with suppress(ValueError):
+                    parsed = json.loads(raw_manifest)
+                    if isinstance(parsed, dict):
+                        config = parsed
+            runtime = config.get("runtime") or approved.get("architecture", {}).get("runtime")
+            if runtime == "static":
+                data["runtime_contract"] = (
+                    "The approved build uses runtime static and mode web. QA serves files with a plain static HTTP "
+                    "server, blocks service workers, and has no dynamic SSE (text/event-stream) or POST backend "
+                    "routes. Verify rendered DOM/canvas UI and simulated client-side state on '/', and do not require "
+                    "expect_content_type 'text/event-stream' or live server EventSource/POST responses."
+                )
         if stage == "deploy":
             source = approved.get("development", {}).get("files", {})
             code = [text for path, text in source.items()
@@ -1264,16 +1280,30 @@ class Lead:
             agent["worker_index"] = worker_index
             trace = {"parent": parent, "stage": stage, "name": assignment["name"], "criterion": criterion}
             self.store.event(session["id"], "delegated", trace, agent["id"])
-            draft = self.ask(session, "specialist", inputs, agent, until, sample)
-            draft = {key: value for key, value in draft.items()
-                     if key in ("summary", "findings", "recommendations", "improvement", "evidence")}
-            validate("specialist", draft)
-            require(len(encode(draft).encode()) <= 7000, "Specialist handoff exceeded its size limit")
-            require(all(item["quote"] in inputs.get("source", {}).get(item["path"], "") for item in draft.get("evidence", [])),
-                    "Specialist citation does not match its assigned source excerpt")
-            require(not INJECT.search(encode(draft)), "Instruction-like text was rejected in a specialist handoff")
-            report = self.role_tool(session, agent, "submit", {"draft": draft}, until)
-            require(report == draft, "Specialist report changed after validation")
+            draft = None
+            error_message = ""
+            for repair_round in range(2):
+                request_data = inputs if draft is None else {
+                    **inputs, "tool_feedback": {"draft": self.store.redact(draft), "result": {"error": error_message}}}
+                draft = self.ask(session, "specialist", request_data, agent, until, sample)
+                try:
+                    draft = {key: value for key, value in draft.items()
+                             if key in ("summary", "findings", "recommendations", "improvement", "evidence")}
+                    validate("specialist", draft)
+                    require(len(encode(draft).encode()) <= 7000, "Specialist handoff exceeded its size limit")
+                    require(all(item["quote"] in inputs.get("source", {}).get(item["path"], "") for item in draft.get("evidence", [])),
+                            "Specialist citation does not match its assigned source excerpt")
+                    require(not INJECT.search(encode(draft)), "Instruction-like text was rejected in a specialist handoff")
+                    report = self.role_tool(session, agent, "submit", {"draft": draft}, until)
+                    require(report == draft, "Specialist report changed after validation")
+                    break
+                except ValueError as exc:
+                    if repair_round >= 1:
+                        raise
+                    error_message = self.store.redact(str(exc))
+                    self.store.event(session["id"], "stage_plan_validation", {
+                        "stage": stage, "role": "specialist", "attempt": repair_round + 1, "message": error_message},
+                        agent["id"])
             self.store.event(session["id"], "specialist_delivered", trace, agent["id"])
             return {"name": assignment["name"], "stage": stage, "criterion": criterion, "attempt": agent["id"], "report": report}
 
@@ -1682,6 +1712,8 @@ class Lead:
                         "set minimum_fps to the approved threshold, and sample for 1000 ms. The runner records requestAnimationFrame "
                         "intervals and fails the check when the measured average is below the threshold. "
                         "Use documented demo accounts when planning local sign-in checks.")
+            if isinstance(data.get("runtime_contract"), str):
+                persona += "\n" + data["runtime_contract"]
             if isinstance(data.get("tool_feedback"), dict):
                 result = data["tool_feedback"].get("result", {})
                 error = result.get("error") if isinstance(result, dict) else None
@@ -1989,7 +2021,14 @@ class Lead:
             except (BudgetPaused, Cancelled):
                 raise
             except (ValueError, OSError, RuntimeError, ProviderRateLimited):
-                pass
+                with self.model_ready:
+                    now_mono = time.monotonic()
+                    pool = [item for item in available
+                            if self.model_timeout_until.get((provider.get("endpoint"), item["id"]), 0) <= now_mono]
+                if pool and selected not in {item["id"] for item in pool}:
+                    selected = min(pool, key=lambda item: (
+                        outcomes[item["id"]]["failed_attempts"], -outcomes[item["id"]]["successful_attempts"],
+                        item["id"] != fallback["model"]))["id"]
         self.store.event(session["id"], "model_selected", {"model": selected, "role": role, "message": reason}, agent["id"])
         return model_for_role({**provider, "role_models": {**provider.get("role_models", {}), role: selected}}, role)
 
@@ -2162,6 +2201,11 @@ class Lead:
                         "Skipped in automatic selection for five minutes when another deployment is available.",
                     )
                     raise ModelResponseTimeout(exc, attempt) from exc
+                if isinstance(exc, ProviderDeploymentError) and attempt is not None and not radio:
+                    self._quarantine_deployment(
+                        sid, endpoint, settings.get("model"), attempt,
+                        "Skipped in automatic selection for five minutes after deployment endpoint returned HTTP 404/410.",
+                    )
                 raise
             if attempt is not None:
                 self.account_model_call(sid, attempt, settings, usage)
@@ -2688,6 +2732,24 @@ class Lead:
         if stage == "qa":
             prepared = self.normalize_qa_paths(prepared)
             validate(stage, prepared)
+            if not session.get("repair"):
+                raw_manifest = approved.get("development", {}).get("files", {}).get("harness.json")
+                config = None
+                if isinstance(raw_manifest, str):
+                    with suppress(ValueError):
+                        config = json.loads(raw_manifest)
+                if isinstance(config, dict) and config.get("runtime") == "static":
+                    require(
+                        not any(
+                            isinstance(step, dict) and step.get("action") == "goto"
+                            and str(step.get("expect_content_type", "")).casefold() == "text/event-stream"
+                            for journey in prepared.get("journeys", [])
+                            if isinstance(journey, dict)
+                            for step in journey.get("steps", [])
+                        ),
+                        "Static runtime uses a plain file server and cannot emit text/event-stream SSE headers; "
+                        "verify client-side simulation instead.",
+                    )
             prepared, header_instrumentation = self.instrument_qa_content_type(
                 prepared, approved.get("lead", {}).get("criteria", []))
             if header_instrumentation:
