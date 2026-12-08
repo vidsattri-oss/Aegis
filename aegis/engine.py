@@ -949,6 +949,8 @@ class Lead:
                 'harness.json allows only "runtime", "mode", and (only for Python or Node) "entry". '
                 'For static runtime with web mode, harness.json MUST be exactly {"runtime":"static","mode":"web"} '
                 '(no "entry" or "index" keys) and files MUST include "index.html" at the root. '
+                "Static mode serves files with a plain static HTTP server and QA blocks service workers; "
+                "simulate client-side state in page JavaScript when in static mode instead of relying on sw.js or SSE/POST backends. "
                 "Web servers bind to HOST/PORT (127.0.0.1:8080). Use standard libraries by default. "
                 "Python dependencies are all direct/transitive name==version pins in requirements.txt and need "
                 "a curated offline wheelhouse; npm requires a v2/v3 content-integrity package-lock and offline cache. "
@@ -1647,6 +1649,8 @@ class Lead:
         if role == "architecture":
             persona += ("\nSupported runtime and mode combinations: static supports only web (requires index.html); "
                         "python and node support web or artifact. "
+                        "Use python or node with mode web whenever the app needs stateful API routes, POST endpoints, "
+                        "or Server-Sent Events (text/event-stream); static only serves static files and QA blocks service workers. "
                         "Return summary, dataModel, api, and boundaries as plain strings (not nested JSON objects). "
                         "Use Python or Node if demo sign-in needs server-side validation. "
                         "Static builds can simulate identities locally. "

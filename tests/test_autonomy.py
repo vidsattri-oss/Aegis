@@ -855,6 +855,7 @@ class AutonomyTest(unittest.TestCase):
         with patch.object(lead, "ask", side_effect=ask):
             with lead.agent(session, "architecture", "architecture", 1, data, time.monotonic() + 15) as agent:
                 self.assertIn("Supported runtime and mode combinations", agent["persona"])
+                self.assertIn("Server-Sent Events", agent["persona"])
                 self.assertIn("plain strings", agent["persona"])
                 result, evidence = lead.produce(session, "architecture", data, {"lead": demo.EXAMPLES["lead"]},
                                                 agent, time.monotonic() + 15, False)
@@ -911,6 +912,7 @@ class AutonomyTest(unittest.TestCase):
         ])
         self.assertEqual([name for name, _ in calls], ["bad-schema", "good"])
         self.assertIn('harness.json MUST be exactly {"runtime":"static","mode":"web"}', calls[0][1])
+        self.assertIn("QA blocks service workers", calls[0][1])
         failure = lead.store.row("SELECT payload FROM events WHERE session_id=? AND kind='model_format_failure'", (sid,))
         self.assertEqual(failure["payload"]["model"], "bad-schema")
 
