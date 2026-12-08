@@ -560,12 +560,16 @@ class Preview:
         if self.closed.is_set():
             return
         self.closed.set()
-        if self.timer:
-            self.timer.cancel()
-        if self.server:
-            self.server.shutdown()
-            self.server.server_close()
-        with contextlib.suppress(Exception):
-            self.docker.remove(self.name)
-        if self.on_close:
-            self.on_close(self)
+        try:
+            if self.timer:
+                self.timer.cancel()
+            if self.server:
+                with contextlib.suppress(Exception):
+                    self.server.shutdown()
+                with contextlib.suppress(Exception):
+                    self.server.server_close()
+        finally:
+            with contextlib.suppress(Exception):
+                self.docker.remove(self.name)
+            if self.on_close:
+                self.on_close(self)

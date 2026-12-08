@@ -234,6 +234,11 @@ def web_app(config):
             yield
         finally:
             app.terminate()
+            try:
+                app.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                app.kill()
+                app.wait()
 
 
 def build(config, *, check_web=True):
@@ -270,49 +275,51 @@ def browser_journeys(journeys):
         page.on("pageerror", lambda error: page_errors.append(str(error)[:240]))
         page.on("console", lambda message: console_errors.append(message.text[:240]) if message.type == "error" else None)
         print(f"Chromium version: {browser.version}", flush=True)
-        for journey in journeys:
-            print("Browser journey: " + journey["name"], flush=True)
-            response_start = len(api_responses)
-            for step in journey["steps"]:
-                action = step["action"]
-                observation = {"action": action}
-                if action == "goto":
-                    response = page.goto(ORIGIN + step["path"], wait_until="domcontentloaded", timeout=9000)
-                    if not response or not response.ok:
-                        raise RuntimeError("Browser navigation failed")
-                    observation.update(goto_observation(response, step))
-                elif action == "title":
-                    expect(page).to_have_title(step["value"])
-                    observation["title"] = page.title()[:240]
-                elif action == "fps":
-                    observation.update(fps_observation(page, step, expect))
-                else:
-                    locator = page.locator(step["selector"])
-                    observation["selector"] = step["selector"]
-                    if action == "visible":
-                        expect(locator).to_be_visible()
-                    elif action == "text":
-                        expect(locator).to_contain_text(step["value"])
-                        observation["text"] = (locator.text_content() or "")[:240]
-                    elif action == "click":
-                        locator.click()
-                    elif action == "fill":
-                        locator.fill(step["value"])
-                print("Browser step passed: " + json.dumps(observation), flush=True)
-            for response in api_responses[response_start:]:
-                evidence = api_response_observation(response)
-                if evidence:
-                    print("Browser API response: " + json.dumps(evidence), flush=True)
-        request_paths = sorted({f"{item['method']} {item['path']}" for item in local_requests})
-        network = {"local_requests": request_paths, "external_requests_blocked": len(external_requests),
-                   "external_fetches": 0}
-        print("Browser network audit: " + json.dumps(network), flush=True)
-        if external_requests:
-            raise RuntimeError("Application attempted an external network request; the sandbox blocked it")
-        diagnostics = {"uncaught_errors": len(page_errors), "console_errors": len(console_errors),
-                       "messages": (page_errors + console_errors)[:5]}
-        print("Browser diagnostics: " + json.dumps(diagnostics), flush=True)
-        browser.close()
+        try:
+            for journey in journeys:
+                print("Browser journey: " + journey["name"], flush=True)
+                response_start = len(api_responses)
+                for step in journey["steps"]:
+                    action = step["action"]
+                    observation = {"action": action}
+                    if action == "goto":
+                        response = page.goto(ORIGIN + step["path"], wait_until="domcontentloaded", timeout=9000)
+                        if not response or not response.ok:
+                            raise RuntimeError("Browser navigation failed")
+                        observation.update(goto_observation(response, step))
+                    elif action == "title":
+                        expect(page).to_have_title(step["value"])
+                        observation["title"] = page.title()[:240]
+                    elif action == "fps":
+                        observation.update(fps_observation(page, step, expect))
+                    else:
+                        locator = page.locator(step["selector"])
+                        observation["selector"] = step["selector"]
+                        if action == "visible":
+                            expect(locator).to_be_visible()
+                        elif action == "text":
+                            expect(locator).to_contain_text(step["value"])
+                            observation["text"] = (locator.text_content() or "")[:240]
+                        elif action == "click":
+                            locator.click()
+                        elif action == "fill":
+                            locator.fill(step["value"])
+                    print("Browser step passed: " + json.dumps(observation), flush=True)
+                for response in api_responses[response_start:]:
+                    evidence = api_response_observation(response)
+                    if evidence:
+                        print("Browser API response: " + json.dumps(evidence), flush=True)
+            request_paths = sorted({f"{item['method']} {item['path']}" for item in local_requests})
+            network = {"local_requests": request_paths, "external_requests_blocked": len(external_requests),
+                       "external_fetches": 0}
+            print("Browser network audit: " + json.dumps(network), flush=True)
+            diagnostics = {"uncaught_errors": len(page_errors), "console_errors": len(console_errors),
+                           "messages": (page_errors + console_errors)[:5]}
+            print("Browser diagnostics: " + json.dumps(diagnostics), flush=True)
+            if external_requests:
+                raise RuntimeError("Application attempted an external network request; the sandbox blocked it")
+        finally:
+            browser.close()
 
 
 def qa(config):

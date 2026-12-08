@@ -26,9 +26,9 @@ from .contracts import (CONTRACTS, DEMO_PASSWORD, DEMO_PASSWORD_ENV, GUARD, INJE
                         require, scoped_plan, validate, validate_workstream_patch, validate_workstreams)
 from .extensions import BROWSER_SKILL_BYTES, Extensions, atomic_text, bounded_text, browser_skill, configuration
 from .mcp_oauth import MCPOAuth
-from .integrations import (DEFAULT_HOSTS, NAME, VERSION, advisories, complete, environment_provider, fetch_source,
-                           foundry_project_endpoint, initial_provider, list_provider_models, packages, provider_key,
-                           provider_settings, reports_charge)
+from .integrations import (DEFAULT_HOSTS, NAME, VERSION, TransientProviderError, advisories, complete,
+                           environment_provider, fetch_source, foundry_project_endpoint, initial_provider,
+                           list_provider_models, packages, provider_key, provider_settings, reports_charge)
 from .repository import Repository, github_url
 from .preflight import CACHES, check_workspace
 from .role_tools import ROLE_TOOLS
@@ -61,6 +61,7 @@ REVIEW_SCOPE = {
 }
 MODEL_TIMEOUT_COOLDOWN = 300
 PROVIDER_RATE_LIMIT_RETRY_DELAYS = (1, 3, 60)
+TRANSIENT_MODEL_RETRY_DELAYS = (1, 3)
 QA_OUTPUT_LIMIT = 16_000
 CHAT_RETRY_REQUEST = re.compile(
     r"^(?:(?:please|can you|could you)\s+)?(?:try again|retry(?:\s+(?:(?:this|the)\s+)?(?:session|build|run))?|"
@@ -2042,23 +2043,35 @@ class Lead:
         self.store.event(sid, "tool_result", {**event, "output": raw}, agent["id"])
         return result
 
-    def record_model_format_failure(self, session, role, agent, settings):
-        model = settings.get("model")
+    def _quarantine_deployment(self, sid, endpoint, model, attempt, message, *, kind="model_timeout",
+                               cooldown=MODEL_TIMEOUT_COOLDOWN, record_cooldown=True):
+        """Record a deployment cooldown, prune expired entries, and log the event."""
         if not isinstance(model, str) or not model:
             return
-        if not session["provider"].get("role_models", {}).get(role):
-            deployment = (settings.get("endpoint"), model)
+        if record_cooldown:
+            deployment = (endpoint, model)
             with self.model_ready:
-                self.model_timeout_until[deployment] = max(
-                    self.model_timeout_until.get(deployment, 0), time.monotonic() + MODEL_TIMEOUT_COOLDOWN)
+                stamp = time.monotonic()
+                self.model_timeout_until = {item: expiry for item, expiry in self.model_timeout_until.items()
+                                            if expiry > stamp}
+                self.model_timeout_until[deployment] = max(self.model_timeout_until.get(deployment, 0), stamp + cooldown)
                 self.model_ready.notify_all()
-        self.store.event(session["id"], "model_format_failure", {
-            "model": model, "cooldown_seconds": MODEL_TIMEOUT_COOLDOWN,
-            "message": "Automatic selection skips this deployment for five minutes after malformed JSON."},
-            agent["id"])
+        if sid is not None:
+            self.store.event(sid, kind, {
+                "model": model, "cooldown_seconds": MODEL_TIMEOUT_COOLDOWN, "message": message,
+            }, attempt)
+
+    def record_model_format_failure(self, session, role, agent, settings):
+        self._quarantine_deployment(
+            session["id"], settings.get("endpoint"), settings.get("model"), agent["id"],
+            "Automatic selection skips this deployment for five minutes after malformed JSON.",
+            kind="model_format_failure",
+            record_cooldown=not session["provider"].get("role_models", {}).get(role),
+        )
 
     def call_model(self, sid, settings, key, persona, data, until, *, attempt=None, radio=False):
         retry = 0
+        transient = 0
         while True:
             try:
                 return self._call_model(sid, settings, key, persona, data, until, attempt=attempt, radio=radio)
@@ -2068,16 +2081,11 @@ class Lead:
                 delay = max(exc.retry_after, PROVIDER_RATE_LIMIT_RETRY_DELAYS[min(retry, len(PROVIDER_RATE_LIMIT_RETRY_DELAYS) - 1)])
                 if retry >= len(PROVIDER_RATE_LIMIT_RETRY_DELAYS) or delay >= self.check(sid, until):
                     if attempt is not None and sid is not None:
-                        endpoint = settings.get("endpoint")
-                        deployment = (endpoint, settings.get("model"))
-                        with self.model_ready:
-                            stamp = time.monotonic()
-                            self.model_timeout_until = {model: expiry for model, expiry in self.model_timeout_until.items()
-                                                        if expiry > stamp}
-                            self.model_timeout_until[deployment] = stamp + max(delay, MODEL_TIMEOUT_COOLDOWN)
-                        self.store.event(sid, "model_timeout", {"model": settings.get("model"),
-                            "cooldown_seconds": MODEL_TIMEOUT_COOLDOWN,
-                            "message": "Skipped in automatic selection for five minutes after rate-limit exhaustion."}, attempt)
+                        self._quarantine_deployment(
+                            sid, settings.get("endpoint"), settings.get("model"), attempt,
+                            "Skipped in automatic selection for five minutes after rate-limit exhaustion.",
+                            cooldown=max(delay, MODEL_TIMEOUT_COOLDOWN),
+                        )
                     raise
                 with self.model_ready:
                     endpoint = settings.get("endpoint")
@@ -2088,6 +2096,18 @@ class Lead:
                 if sid is not None:
                     self.store.event(sid, "provider_backoff", {"model": settings.get("model"), "retry": retry,
                                                                "wait_seconds": delay}, attempt)
+            except (TransientProviderError, http.client.HTTPException, ConnectionResetError, BrokenPipeError):
+                if radio or transient >= len(TRANSIENT_MODEL_RETRY_DELAYS):
+                    raise
+                delay = TRANSIENT_MODEL_RETRY_DELAYS[transient]
+                if delay >= self.check(sid, until):
+                    raise
+                transient += 1
+                if sid is not None:
+                    self.store.event(sid, "provider_backoff", {"model": settings.get("model"), "retry": transient,
+                                                               "wait_seconds": delay}, attempt)
+                self.closed.wait(delay)
+                self.check(sid, until)
 
     def _call_model(self, sid, settings, key, persona, data, until, *, attempt=None, radio=False):
         project = self.get(sid)["project_id"] if sid is not None else None
@@ -2137,15 +2157,10 @@ class Lead:
                 if isinstance(exc, MeteredModelError) and exc.budget_reached:
                     raise BudgetPaused(str(exc)) from exc
                 if isinstance(exc, TimeoutError) and attempt is not None and not radio:
-                    deployment = (endpoint, settings.get("model"))
-                    with self.model_ready:
-                        stamp = time.monotonic()
-                        self.model_timeout_until = {model: expiry for model, expiry in self.model_timeout_until.items()
-                                                    if expiry > stamp}
-                        self.model_timeout_until[deployment] = stamp + MODEL_TIMEOUT_COOLDOWN
-                    self.store.event(sid, "model_timeout", {"model": settings.get("model"),
-                        "cooldown_seconds": MODEL_TIMEOUT_COOLDOWN,
-                        "message": "Skipped in automatic selection for five minutes when another deployment is available."}, attempt)
+                    self._quarantine_deployment(
+                        sid, endpoint, settings.get("model"), attempt,
+                        "Skipped in automatic selection for five minutes when another deployment is available.",
+                    )
                     raise ModelResponseTimeout(exc, attempt) from exc
                 raise
             if attempt is not None:

@@ -151,3 +151,19 @@ class ProviderTransportTest(unittest.TestCase):
             self.assertEqual(headers["MCP-Protocol-Version"], VERSION)
             self.assertEqual(headers["Authorization"], "Bearer fixture-token")
             self.assertEqual(headers["X-Test-Key"], "fixture-key")
+
+    def test_transient_http_gateway_and_non_json_bodies_raise_transient_provider_error(self):
+        settings = integrations.provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "m"})
+        for status in (408, 502, 503, 504):
+            response = Mock(status=status)
+            conn = Mock()
+            conn.getresponse.return_value = response
+            with patch("aegis.integrations.http.client.HTTPConnection", return_value=conn):
+                with self.assertRaises(integrations.TransientProviderError):
+                    integrations.request("http://127.0.0.1:8181/v1/chat/completions", payload={"model": "m"})
+        with patch("aegis.integrations.request", return_value=(b"<html>bad gateway</html>", "text/html")):
+            with self.assertRaisesRegex(integrations.TransientProviderError, "non-JSON HTTP response"):
+                integrations.complete(settings, "", "persona", {}, 5)
+        with patch("aegis.integrations.request", return_value=(b"[]", "application/json")):
+            with self.assertRaisesRegex(integrations.TransientProviderError, "non-object JSON payload"):
+                integrations.complete(settings, "", "persona", {}, 5)

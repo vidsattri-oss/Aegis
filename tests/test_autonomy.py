@@ -1,4 +1,5 @@
 import copy
+import http.client
 import json
 import threading
 import time
@@ -15,7 +16,7 @@ from aegis import demo
 from aegis.contracts import CONTRACTS, PERSONAS, validate
 from aegis.engine import (ATTEMPTS, MAX_REPAIR_ROUNDS, PROVIDER_RATE_LIMIT_RETRY_DELAYS, Lead,
                           omit_unapproved_planning_urls, planning_urls, research_discovery_budget, with_model_pool)
-from aegis.integrations import provider_settings
+from aegis.integrations import TransientProviderError, provider_settings
 from aegis.role_tools import invoke
 from aegis.sandbox import ExecutionFailed, adaptive_session_limit, execution_plan, execution_policy
 from aegis.usage import ProviderRateLimited
@@ -969,3 +970,32 @@ class AutonomyTest(unittest.TestCase):
         self.assertEqual(len(pools), before_calls)
         self.assertEqual(len(lead.store.rows("SELECT id FROM events WHERE session_id=? AND kind='model_timeout'", (sid,))),
                          before_timeouts)
+
+    def test_transient_transport_errors_retry_before_succeeding_or_failing(self):
+        attempts = []
+
+        def flaky(_settings, _key, _persona, _data, _timeout):
+            attempts.append(len(attempts) + 1)
+            if len(attempts) == 1:
+                raise TransientProviderError("502 Bad Gateway")
+            if len(attempts) == 2:
+                raise http.client.RemoteDisconnected("peer closed connection")
+            return '{"summary":"Recovered"}', (2, 2)
+
+        lead = self.lead(test_workspace.DockerFixture(), model=flaky)
+        settings = provider_settings({"kind": "local", "endpoint": "http://127.0.0.1:8181/v1", "model": "fixture"})
+        project = lead.create_project("Transient transport")
+        sid = lead.store.session(project["id"], "Survive gateway glitches", settings)
+        with patch.object(lead.closed, "wait", return_value=False) as wait_mock:
+            result, _ = lead.call_model(sid, settings, "", "persona", {}, time.monotonic() + 30)
+        self.assertEqual(result, '{"summary":"Recovered"}')
+        self.assertEqual(attempts, [1, 2, 3])
+        self.assertEqual([call.args[0] for call in wait_mock.call_args_list], [1, 3])
+        backoffs = lead.store.rows("SELECT payload FROM events WHERE session_id=? AND kind='provider_backoff' ORDER BY id",
+                                   (sid,))
+        self.assertEqual([row["payload"]["wait_seconds"] for row in backoffs], [1, 3])
+
+        with patch.object(lead, "_call_model", side_effect=TransientProviderError("503 Unavailable")), \
+                patch.object(lead.closed, "wait", return_value=False):
+            with self.assertRaises(TransientProviderError):
+                lead.call_model(sid, settings, "", "persona", {}, time.monotonic() + 30)

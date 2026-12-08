@@ -8,6 +8,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from contextlib import closing, redirect_stdout
@@ -16,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 from containers import runtime
-from aegis.sandbox import Docker, RoleChannel, run_command
+from aegis.sandbox import Docker, Preview, RoleChannel, run_command
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -310,3 +311,34 @@ class DockerTransportTest(unittest.TestCase):
             run_command([sys.executable, "-c", "raise SystemExit(4)"])
         with self.assertRaises(TimeoutError):
             run_command([sys.executable, "-c", "import time; time.sleep(2)"], timeout=0.1)
+
+    def test_preview_close_and_web_app_cleanup_on_errors(self):
+        removed = []
+        closed = []
+        preview = Preview.__new__(Preview)
+        preview.name = "preview-cleanup"
+        preview.closed = threading.Event()
+        preview.timer = Mock()
+        preview.server = Mock()
+        preview.server.shutdown.side_effect = RuntimeError("shutdown stuck")
+        preview.docker = Mock()
+        preview.docker.remove.side_effect = removed.append
+        preview.on_close = closed.append
+        preview.close()
+        self.assertEqual(removed, ["preview-cleanup"])
+        self.assertEqual(closed, [preview])
+
+        app = Mock()
+        app.__enter__ = Mock(return_value=app)
+        app.__exit__ = Mock(return_value=False)
+        app.wait.side_effect = [subprocess.TimeoutExpired("app", 3), 0]
+        response = Mock(status=200)
+        conn = Mock()
+        conn.getresponse.return_value = response
+        with patch("containers.runtime.subprocess.Popen", return_value=app), \
+                patch("containers.runtime.wait_app"), \
+                patch("containers.runtime.http.client.HTTPConnection", return_value=conn):
+            with runtime.web_app({"runtime": "static", "mode": "web"}):
+                pass
+        app.terminate.assert_called_once_with()
+        app.kill.assert_called_once_with()

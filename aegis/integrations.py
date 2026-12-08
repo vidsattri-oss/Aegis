@@ -20,6 +20,11 @@ DEFAULT_HOSTS = (
     "learn.microsoft.com", "docs.docker.com", "www.sqlite.org", "www.w3.org", "owasp.org",
     "pypi.org", "registry.npmjs.org", "advisories.gitlab.com",
 )
+TRANSIENT_HTTP_STATUSES = frozenset({408, 502, 503, 504})
+
+
+class TransientProviderError(RuntimeError):
+    """Retryable upstream gateway or malformed HTTP transport failure."""
 OSV = "https://api.osv.dev/v1/querybatch"
 NAME = re.compile(r"(?:@[a-z0-9._-]+/)?[a-z0-9][a-z0-9_.-]{0,125}\Z", re.I)
 PYTHON_PIN = re.compile(r"([A-Za-z0-9][A-Za-z0-9_.-]{0,125})==([0-9][A-Za-z0-9_.+!-]{0,79})\Z")
@@ -97,6 +102,8 @@ def request(url, *, payload=None, headers=None, timeout=30, limit=MAX_BYTES * 2,
                                         Usage((0, 0), 0, "vendor_blocked"), budget_reached=True)
             if response.status == 429:
                 raise ProviderRateLimited(rate_limit_delay(response))
+            if response.status in TRANSIENT_HTTP_STATUSES:
+                raise TransientProviderError(f"{location.hostname} returned HTTP {response.status}")
             raise RuntimeError(f"{location.hostname} returned HTTP {response.status}")
         chunks = bytearray()
         while len(chunks) <= limit:
@@ -268,7 +275,12 @@ def complete(settings, key, persona, data, timeout):
             payload["response_format"] = {"type": "json_object"}
         openrouter = reports_charge(settings)
         response, _ = request(settings["endpoint"] + "/chat/completions", timeout=timeout, headers=headers, payload=payload)
-        obj = json.loads(response)
+        try:
+            obj = json.loads(response)
+        except json.JSONDecodeError as exc:
+            raise TransientProviderError(f"{settings['kind']} provider returned non-JSON HTTP response") from exc
+        if not isinstance(obj, dict):
+            raise TransientProviderError(f"{settings['kind']} provider returned non-object JSON payload")
         usage = obj.get("usage") or {}
         amount, cost_source = usage.get("cost") if openrouter else None, "vendor_charge"
         if openrouter and usage.get("is_byok") is True:
